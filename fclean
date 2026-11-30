@@ -47,15 +47,24 @@ die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 notice() { printf '%s\n' "$*" >&2; }
 present() { [[ -e $1 || -L $1 ]]; }
 
-mode=${1:---help}
-case $mode in
-    --keep|--unkeep) (( $# <= 2 )) && [[ $# == 1 || -n $2 ]] || { usage >&2; exit 2; } ;;
-    *) (( $# <= 1 )) || { usage >&2; exit 2; } ;;
-esac
+is_option() {
+    case $1 in
+        --help|-h|--dry-run|--clean|--fclean|--keep|--unkeep|--kept-list|--migrate|--migrate-cache|--alias|--install|--uninstall|--funinstall|--prepare-env) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+if (( $# == 0 )); then usage; exit 0; fi
+mode=$1
+is_option "$mode" || { usage >&2; exit 2; }
+if (( $# > 1 )); then
+    if (( $# != 2 )) || [[ $mode != --keep && $mode != --unkeep ]] || [[ -z $2 ]] || is_option "$2"; then
+        usage >&2
+        exit 2
+    fi
+fi
 case $mode in
     --help|-h) usage; exit 0 ;;
-    --dry-run|--clean|--fclean|--keep|--unkeep|--kept-list|--migrate|--migrate-cache|--alias|--install|--uninstall|--funinstall|--prepare-env) ;;
-    *) usage >&2; exit 2 ;;
 esac
 
 [[ $(uname -s) == Linux && $EUID != 0 ]] || die 'Ejecuta fclean como usuario del campus en Ubuntu.'
@@ -186,7 +195,8 @@ has_legacy_block() {
 write_zsh_alias() {
     local command
     printf -v command '() { FCLEAN_RELOAD_ZSH=1 /bin/bash %q "$@" || return $?; ' "$1"
-    command+='if [[ $# == 1 && $1 == --alias ]]; then set --; builtin source "${ZDOTDIR:-$HOME}/.zshrc"; fi; }'
+    command+='if [[ $# == 1 && $1 == --alias ]]; then set --; builtin source "${ZDOTDIR:-$HOME}/.zshrc"; '
+    command+='elif [[ $# == 1 && $1 == --funinstall ]]; then builtin unalias fclean; fi; }'
     printf 'alias fclean=%q\n' "$command"
 }
 
@@ -529,7 +539,23 @@ from pathlib import Path
 user_home = Path.home().resolve()
 registry = Path(os.environ.get("XDG_CONFIG_HOME") or user_home / ".config") / "fclean/protected-projects.json"
 
-def read_projects():
+def migrated_project(path):
+    # Las migraciones dejan un enlace en la ruta que pudo registrarse antes del traslado.
+    for relative in (".cache", ".vscode/extensions"):
+        source = str(user_home / relative)
+        if path == source or path.startswith(source + "/"):
+            destination = os.path.join(os.path.realpath(user_home / "sgoinfre"), os.environ["USER"], relative)
+            if os.path.realpath(source) == destination:
+                return destination + path[len(source):]
+    return path
+
+def registered_locations(projects):
+    locations = {}
+    for project in sorted(projects):
+        locations.setdefault(migrated_project(project), project)
+    return locations
+
+def read_projects(*, physical=False):
     try:
         if registry.parent.is_symlink():
             raise ValueError("la carpeta de configuración es un enlace")
@@ -546,7 +572,7 @@ def read_projects():
                 not isinstance(p, str) or not os.path.isabs(p) or os.path.normpath(p) != p
                 or "\0" in p or Path(p) in (user_home, *user_home.parents) for p in entries):
             raise ValueError("se esperaba una lista de rutas absolutas de proyectos")
-        return set(entries)
+        return set(registered_locations(entries)) if physical else set(entries)
     except (ValueError, OSError) as exc:
         raise SystemExit(f"No se puede leer el registro {str(registry)!r}: {exc}")
 
@@ -604,10 +630,10 @@ case $mode in
 mode, target = sys.argv[1:]
 try:
     if mode == "--kept-list":
-        projects = read_projects()
+        projects = registered_locations(read_projects())
         if not projects:
             print("No hay proyectos protegidos.")
-        for project in sorted(projects):
+        for project in sorted(projects.values()):
             suffix = "" if os.path.isdir(project) else " (ruta ausente)"
             print(f"{project!r}{suffix}")
         sys.exit(0)
@@ -617,11 +643,16 @@ try:
     stored = read_projects()
     if mode == "--unkeep" and os.path.abspath(target) in stored:
         project = os.path.abspath(target)
-    elif mode == "--unkeep" and str(path) in stored:
+    elif mode == "--unkeep" and not path.exists():
+        project = str(path)
+    elif path.is_dir() and str(path) in registered_locations(stored):
         project = str(path)
     else:
         if not path.is_dir() or not (project := project_root(path, search_python_parents=True)):
             raise ValueError(f"no se ha encontrado un proyecto Git o Python en {str(path)!r}")
+    if mode == "--unkeep" and not stored:
+        print(f"Proyecto sin protección en el registro: {project!r}")
+        sys.exit(0)
     if registry.parent.is_symlink():
         raise ValueError("la carpeta de configuración es un enlace")
     registry.parent.mkdir(parents=True, exist_ok=True)
@@ -633,10 +664,13 @@ try:
             raise ValueError("bloqueo del registro inesperado")
         fcntl.flock(fd, fcntl.LOCK_EX)
         projects = read_projects()
+        location = migrated_project(project)
+        locations = registered_locations(projects)
         if mode == "--keep":
-            updated = projects | {project}
+            locations.setdefault(location, project)
         else:
-            updated = projects - {project}
+            locations.pop(location, None)
+        updated = set(locations.values())
         if updated != projects:
             with tempfile.NamedTemporaryFile(mode="w", dir=registry.parent, prefix=".protected-projects.",
                                              encoding="utf-8", delete=False) as tmp:
@@ -675,7 +709,7 @@ mounts = set(sys.argv[4:])
 uid = os.getuid()
 device = os.stat(home).st_dev
 pruned = mounts | {os.path.join(home, "sgoinfre"), os.path.join(home, "goinfre")}
-projects = set() if removing_tracking else read_projects()
+projects = set() if removing_tracking else read_projects(physical=True)
 managed_caches = {os.path.join(home, ".cache")}
 if sgo_root:
     managed_caches.add(os.path.join(sgo_root, ".cache"))
@@ -696,9 +730,8 @@ if not force and not removing_tracking:
         ".local/share/Trash", ".npm/_cacache", ".bun/install/cache",
         ".local/share/pypoetry/venv", ".local/share/pipx", ".local/pipx", ".local/share/uv/tools",
     ))
-# Se admite el nombre de los metadatos antiguos para seguir reconociendo esos venvs.
 venv_entries = {"bin", "include", "lib", "lib64", "share", "etc", "pyvenv.cfg",
-                ".gitignore", ".Python", "CACHEDIR.TAG", ".fclean-keep"}
+                ".gitignore", ".Python", "CACHEDIR.TAG"}
 if force:
     venv_entries.update({"pipx_metadata.json", "uv-receipt.toml", ".lock"})
 cutoff = time.time() - 5 * 24 * 60 * 60
@@ -1124,7 +1157,7 @@ def process_venv(path, site, identity):
             if (not os.path.samestat(identity, os.lstat(moved)) or contains_mount(moved) or
                     not trusted_site(moved, moved_site) or not set(os.listdir(moved)) <= venv_entries or
                     eligible_size(moved, moved_site, moved=True) is None or
-                    (not confirmed and protection_reason(path, read_projects()))):
+                    (not confirmed and protection_reason(path, read_projects(physical=True)))):
                 raise ValueError("el entorno cambió durante la limpieza")
             if not force and (not project_quiet(project, path, staging) or not check_tracking(moved_site) or
                     os.stat(os.path.join(moved_site, startup)).st_mtime > cutoff):
@@ -1320,7 +1353,7 @@ markers = {".git", ".hg", ".svn", "pyvenv.cfg", "conda-meta"}
 uid = os.getuid()
 files = blocks = directories = 0
 remaining_links = {}
-projects = read_projects()
+projects = read_projects(physical=True)
 decisions = {}
 removable_venvs = {}
 registry_dir = registry.parent.stat() if registry.exists() else None
@@ -1349,7 +1382,7 @@ def clean(fd, relative, mount, apply, selected=None):
             return False
     if "pyvenv.cfg" in names:
         path = os.readlink(f"/proc/self/fd/{fd}")
-        reason = protection_reason(path, read_projects() if apply else projects)
+        reason = protection_reason(path, read_projects(physical=True) if apply else projects)
         if reason:
             if not remove_cached_venvs:
                 if sys.argv[1] == "--dry-run":

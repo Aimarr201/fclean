@@ -16,7 +16,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "fclean"
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "requiere Ubuntu y /proc")
-class CleanLocationsTests(unittest.TestCase):
+class CliSandbox(unittest.TestCase):
     def setUp(self):
         import pwd
 
@@ -83,6 +83,8 @@ class CleanLocationsTests(unittest.TestCase):
         path.write_text(content)
         return path
 
+
+class CleanLocationsTests(CliSandbox):
     def allocated_kib(self, *paths):
         entries = {(info.st_dev, info.st_ino): info.st_blocks
                    for path in paths for info in (path.lstat(),)}
@@ -217,6 +219,32 @@ printf '%s' "$status"
                 self.assertIn("Limpieza desde la actualización:", result.stdout)
                 self.assertEqual(installed.read_text(), upstream)
                 self.assertFalse(cached.exists())
+
+    def test_update_after_reinstall_preserves_registry_and_revalidates_the_new_copy(self):
+        self.stub_update_server()
+        project = self.put("proyecto/requirements.txt", "").parent
+        self.run_cli("--keep", project)
+        self.run_cli("--install")
+        installed = self.home / ".config/fclean/fclean"
+        upstream = installed.read_text() + "\n# revisión publicada\n"
+        self.put("upstream-script", upstream)
+        self.put("update-status", "200")
+        self.run_command("bash", installed, "--clean")
+        self.run_command("bash", installed, "--uninstall")
+        self.run_cli("--install")
+        self.assertNotEqual(installed.read_text(), upstream)
+        self.run_command("bash", installed, "--clean")
+        self.assertEqual(installed.read_text(), upstream)
+        self.put("update-status", "304")
+        self.run_command("bash", installed, "--clean")
+        requests = (self.home / "update-requests").read_text().splitlines()
+        self.assertEqual([r.split()[-1] for r in requests], ["sin-etag", "sin-etag", '"revision-2"'])
+        self.assertEqual(self.run_command("bash", installed, "--kept-list").stdout.splitlines(), [repr(str(project))])
+        self.assertEqual(len(list(installed.parent.glob("*.etag"))), 1)
+        self.assertEqual((self.home / ".zshrc").read_text().count("alias fclean="), 1)
+        self.run_command("bash", installed, "--funinstall")
+        self.assertFalse(installed.parent.exists())
+        self.assertTrue((project / "requirements.txt").exists())
 
     def test_manual_clean_uses_an_updated_runtime_copy_without_replacing_source(self):
         self.stub_update_server()
@@ -477,8 +505,6 @@ printf '%s' "$status"
             self.run_command(sys.executable, "-I", "-m", "venv", "--without-pip", venv)
         (local.parent / ".temporal").touch()
         (moved.parent / ".temporal").touch()
-        (local / ".fclean-keep").touch()
-        (moved / "lib/.fclean-keep").touch()
         for project in (kept.parent, kept_remote.parent):
             (project / "requirements.txt").touch()
             self.run_cli("--keep", project)
@@ -507,10 +533,11 @@ printf '%s' "$status"
         sub.mkdir()
         link = self.home / "enlace"
         link.symlink_to(sub)
+        original_entries = set(worktree.rglob("*"))
         self.run_command("bash", SCRIPT, "--keep", cwd=sub)
         self.run_cli("--keep", link)
         self.assertEqual(json.loads(registry.read_text()), [str(worktree)])
-        self.assertFalse((worktree / ".fclean-keep").exists())
+        self.assertEqual(set(worktree.rglob("*")), original_entries)
         self.run_cli("--keep", repo)
         python = self.put("python/pyproject.toml").parent
         module = self.put("python/src/pkg.py").parent
@@ -1508,12 +1535,15 @@ printf '%s' "$status"
         cached = self.put(".cache/visible")
         with (self.runtime / "42-fclean.lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            for option in ("--clean", "--fclean", "--migrate", "--migrate-cache", "--alias", "--install", "--uninstall", "--funinstall"):
+            for option in ("--clean", "--fclean", "--keep", "--unkeep", "--migrate", "--migrate-cache",
+                           "--alias", "--install", "--uninstall", "--funinstall"):
                 with self.subTest(option=option):
                     result = self.run_cli(option, check=False)
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     self.assertIn("bloqueo", result.stderr)
             self.assertIn("Contenido que se eliminaría", self.run_cli("--dry-run").stdout)
+            self.assertIn("No hay proyectos", self.run_cli("--kept-list").stdout)
+            self.assertIn("Uso:", self.run_cli("--help").stdout)
         self.assertTrue(cached.is_file())
 
 

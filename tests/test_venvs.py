@@ -200,18 +200,6 @@ input()
         self.assertIn("ajeno o modificado", self.inspect("--clean", 30).stderr)
         self.assertEqual(module.read_bytes(), custom)
 
-    def test_old_keep_files_do_not_exclude_an_inactive_venv(self):
-        for directory in (self.project, self.env, self.site):
-            (directory / ".fclean-keep").touch()
-        self.inspect("--clean")
-        self.assertTrue(self.stamp.exists())
-        preview = self.inspect("--dry-run", 12)
-        self.assertIn(str(self.env), preview.stdout)
-        self.assertNotIn("Venv protegido", preview.stderr)
-        self.inspect("--clean", 12)
-        self.assertFalse(self.env.exists())
-        self.assertTrue((self.project / ".fclean-keep").exists())
-
     def test_registered_project_protects_multiple_venvs_until_individually_confirmed(self):
         self.inspect("--clean")
         second = self.project / "otro entorno"
@@ -295,17 +283,11 @@ input()
         self.assertFalse(self.env.exists())
         self.assertEqual(self.source.read_text(), "print(42)\n")
 
-    def test_fclean_ignores_old_keep_files_without_prompting(self):
-        for directory in (self.home, self.project, self.env, self.site):
-            (directory / ".fclean-keep").touch()
-        result = self.inspect("--fclean", answers="n\n")
-        self.assertNotIn("[y/N]", result.stderr)
-        self.assertFalse(self.env.exists())
-        self.assertTrue(self.source.exists())
-
     def test_fclean_without_project_or_tracking(self):
         self.source.unlink()
-        self.assertIn(str(self.env), self.inspect("--fclean").stdout)
+        result = self.inspect("--fclean")
+        self.assertIn(str(self.env), result.stdout)
+        self.assertNotIn("[y/N]", result.stderr)
         self.assertFalse(self.env.exists())
         self.assertTrue(self.project.is_dir())
 
