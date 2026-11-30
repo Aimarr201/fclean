@@ -13,14 +13,12 @@ wget -P ~/.config/fclean https://raw.githubusercontent.com/Aimarr201/fclean/main
 
 ## Instalación recomendada
 
-Para el uso habitual, se recomienda usar `--install`. Esto añade el alias `fclean` a la terminal y activa `--clean` cada inicio de sesión.
+Para el uso habitual, se recomienda usar `--install`. Esto añade el alias `fclean` a la terminal actual y activa `--clean` cada inicio de sesión.
 
-
-```bash
-bash ~/.config/fclean/fclean --install
+```zsh
+source ~/.config/fclean/fclean --install
 ```
 
-Abre una nueva terminal para usar el alias desde cualquier carpeta. Ejecuta `fclean --clean` si quieres limpiar al momento.
 
 > [!NOTE]
 > Si ejecutaste `--install` desde otro directorio o un repositorio clonado, ya puedes borrar esa carpeta original porque el script queda guardado en `~/.config/fclean/fclean`.
@@ -30,9 +28,12 @@ Abre una nueva terminal para usar el alias desde cualquier carpeta. Ejecuta `fcl
 
 Para añadir solo el alias:
 
-```bash
-bash ~/.config/fclean/fclean --alias
+```zsh
+source ~/.config/fclean/fclean --alias
 ```
+
+> [!NOTE]
+> Si estás en la carpeta de una descarga o de un clon, usa `source ./fclean --alias`. El script retira la descarga o el clon oficial recién creado una vez que verifica la copia instalada. Conserva los repositorios con cambios locales.
 
 Para ejecutar la limpieza en cualquier momento:
 
@@ -41,18 +42,19 @@ fclean --clean
 ```
 
 
-Abre una nueva terminal Zsh para usar el alias desde cualquier carpeta.
-
 ## Qué hace
 
 | Opción | Qué hace |
 | --- | --- |
 | `--dry-run` | Muestra qué se limpiaría, cuánto espacio se podría liberar y qué se puede migrar, sin modificar nada. |
 | `--clean` | Limpia cachés, versiones obsoletas de extensiones, la papelera y los venvs que lleven 5 días sin actividad. |
-| `--fclean` | Aplica la misma limpieza y borra de inmediato los venvs reconocidos, incluso si están activos. |
+| `--fclean` | Borra los venvs reconocidos, incluso activos. Pide confirmación para cada venv protegido. |
+| `--keep [ruta]` | Añade la protección de venv al proyecto indicado o al actual. |
+| `--unkeep [ruta]` | Retira la protección de venv al proyecto indicado o del actual. |
+| `--kept-list` | Muestra los proyectos protegidos. |
 | `--migrate-cache` | Traslada `~/.cache` a `sgoinfre` y deja un enlace simbólico. |
 | `--migrate` | Traslada las extensiones de VS Code a `sgoinfre` y deja un enlace simbólico. |
-| `--alias` | Añade solo el alias de Zsh apuntando a `~/.config/fclean/fclean` (no copia el script). |
+| `--alias` | Añade el alias de Zsh apuntando a `~/.config/fclean/fclean`. |
 | `--install` | Copia el script en `~/.config/fclean/fclean` e instala el alias, el inicio automático y la configuración de Zsh para `sgoinfre`. |
 | `--uninstall` | Desactiva el inicio automático y retira la configuración de `sgoinfre` de Zsh. Conserva el alias y el seguimiento de los venvs. |
 | `--funinstall` | Retira el script instalado, el inicio automático, el alias, las copias de `.zshrc` y el seguimiento de los venvs. Conserva los venvs y los enlaces migrados a `sgoinfre`. |
@@ -70,13 +72,20 @@ Abre una nueva terminal Zsh para usar el alias desde cualquier carpeta.
 
 Cuando `--clean` encuentra por primera vez un entorno virtual de Python asociado a un proyecto, empieza a registrar su uso. Solo lo borra tras cinco días completos sin actividad detectable en el entorno ni en el proyecto.
 
-Para conservar un venv con `--clean`, crea este archivo en la raíz del proyecto o del venv.
+Para conservar un venv, usa `fclean --keep` desde cualquier subcarpeta de un repositorio Git o proyecto Python. También puedes indicar una ruta, aunque todavía no hayas creado el venv.
 
 ```bash
-touch .fclean-keep
+fclean --keep ~/42/mi-proyecto
+fclean --kept-list
+fclean --unkeep ~/42/mi-proyecto
 ```
 
-`--fclean` se ejecuta solo de forma manual e ignora la asociación a proyectos.
+Con `--fclean`, cada venv protegido pregunta si lo quieres borrar o no. Aunque borres el venv el proyecto sigue registrado.
+
+`--uninstall` conserva el registro y `--funinstall` lo elimina.
+
+> [!WARNING]
+> Si mueves o renombras el proyecto, registra su nueva ruta con `--keep` y retira la anterior con `--unkeep`.
 
 ### Migrar a sgoinfre
 

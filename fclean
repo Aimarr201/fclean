@@ -1,26 +1,45 @@
 #!/usr/bin/env bash
 # fclean para las sesiones de usuario de Ubuntu del campus 42.
 # fclean: actualizaciones v1
+# Con source, la Zsh que inició la instalación recarga su configuración al terminar.
+if [ -n "${ZSH_VERSION:-}" ] && [ -z "${BASH_VERSION:-}" ]; then
+    if [[ $ZSH_EVAL_CONTEXT == *:file ]]; then
+        if [[ $# != 1 || ( $1 != --alias && $1 != --install ) ]]; then
+            printf '%s\n' 'Usa source ./fclean --install o source ./fclean --alias para configurar esta sesión.' >&2
+            return 2
+        fi
+        FCLEAN_RELOAD_ZSH=1 /bin/bash -- "${(%):-%x}" "$1" || return $?
+        # El directorio actual puede haber sido el clon recién retirado.
+        if [[ ! -d $PWD ]]; then builtin cd -q -- "$HOME" || return $?; fi
+        set --
+        builtin source "${ZDOTDIR:-$HOME}/.zshrc"
+        return $?
+    fi
+    exec /bin/bash -- "$0" "$@"
+fi
 set -euo pipefail
 umask 077
 shopt -s nullglob
 
 usage() {
     cat <<'HELP'
-Uso: fclean [opción] o bash fclean [opción]
+Uso: fclean [opción [ruta]] o bash fclean [opción [ruta]]
 
   --dry-run        Muestra qué se limpiaría y qué puede migrarse.
   --clean          Comprueba actualizaciones y limpia. Venvs tras 5 días de inactividad.
-  --fclean         Misma limpieza con borrado inmediato de venvs reconocidos.
+  --fclean         Borra los venvs reconocidos y pregunta por cada venv protegido.
+  --keep [ruta]    Protege los venvs del proyecto indicado o del proyecto actual.
+  --unkeep [ruta]  Retira la protección registrada del proyecto.
+  --kept-list      Muestra los proyectos protegidos, incluso si se han movido.
   --migrate        Traslada las extensiones de VS Code a sgoinfre.
   --migrate-cache  Traslada ~/.cache a sgoinfre.
-  --alias          Añade solo el alias de Zsh a la copia de ~/.config/fclean.
+  --alias          Instala el script y el alias de Zsh, y retira la descarga original.
   --install        Configura el alias en Zsh y la limpieza al iniciar sesión.
   --uninstall      Retira el inicio automático y la configuración de sgoinfre; conserva el alias.
   --funinstall     Retira toda la instalación, incluido el script y el seguimiento de venvs.
   -h, --help       Muestra esta ayuda, también disponible sin opciones.
 
-La limpieza borra datos sin confirmación. Cierra las aplicaciones antes de migrar.
+Los datos sin protección se limpian sin confirmación. Cierra las aplicaciones antes de migrar.
 HELP
 }
 
@@ -28,28 +47,40 @@ die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 notice() { printf '%s\n' "$*" >&2; }
 present() { [[ -e $1 || -L $1 ]]; }
 
-(( $# <= 1 )) || { usage >&2; exit 2; }
-mode=${1:---help}
-case $mode in
-    --help|-h) usage; exit 0 ;;
-    --dry-run|--clean|--fclean|--migrate|--migrate-cache|--alias|--install|--uninstall|--funinstall|--prepare-env) ;;
-    *) usage >&2; exit 2 ;;
-esac
+is_option() {
+    case $1 in
+        --help|-h|--dry-run|--clean|--fclean|--keep|--unkeep|--kept-list|--migrate|--migrate-cache|--alias|--install|--uninstall|--funinstall|--prepare-env) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 
-[[ $(uname -s) == Linux && $EUID != 0 ]] || die 'Ejecuta fclean como usuario del campus en Ubuntu.'
-[[ ${HOME:-} == /* && -d $HOME ]] || die 'HOME debe ser un directorio absoluto.'
-home=$(realpath -e -- "$HOME")
-[[ $home != / ]] || die 'HOME apunta a la raíz.'
-account=$(id -un)
-[[ ${USER:-} == "$account" && -n $account && $account != */* && $account != . && $account != .. ]] ||
-    die 'USER debe coincidir con el nombre de la cuenta de la sesión.'
-sgo="$HOME/sgoinfre/$USER"
-config=${XDG_CONFIG_HOME:-$HOME/.config}
-[[ $config == /* ]] || die 'XDG_CONFIG_HOME debe ser absoluto.'
-installed="$config/fclean/fclean"
-desktop="$config/autostart/42-fclean.desktop"
+validate_arguments() {
+    is_option "$1" || { usage >&2; exit 2; }
+    if (( $# <= 1 )); then return 0; fi
+    if (( $# != 2 )) || [[ $1 != --keep && $1 != --unkeep ]] || [[ -z $2 ]] || is_option "$2"; then
+        usage >&2
+        exit 2
+    fi
+}
+
+initialize_paths() {
+    local account
+    [[ $(uname -s) == Linux && $EUID != 0 ]] || die 'Ejecuta fclean como usuario del campus en Ubuntu.'
+    [[ ${HOME:-} == /* && -d $HOME ]] || die 'HOME debe ser un directorio absoluto.'
+    home=$(realpath -e -- "$HOME")
+    [[ $home != / ]] || die 'HOME apunta a la raíz.'
+    account=$(id -un)
+    [[ ${USER:-} == "$account" && -n $account && $account != */* && $account != . && $account != .. ]] ||
+        die 'USER debe coincidir con el nombre de la cuenta de la sesión.'
+    sgo="$HOME/sgoinfre/$USER"
+    config=${XDG_CONFIG_HOME:-$HOME/.config}
+    [[ $config == /* ]] || die 'XDG_CONFIG_HOME debe ser absoluto.'
+    installed="$config/fclean/fclean"
+    desktop="$config/autostart/42-fclean.desktop"
+    zshrc="${ZDOTDIR:-$HOME}/.zshrc"
+}
+
 marker='# Gestionado por 42-fclean'
-zshrc="${ZDOTDIR:-$HOME}/.zshrc"
 begin='# >>> 42-SGOINFRE-SHIELD >>>'
 end='# <<< 42-SGOINFRE-SHIELD <<<'
 env_begin='# >>> fclean: entorno sgoinfre >>>'
@@ -58,8 +89,10 @@ alias_begin='# >>> fclean: alias >>>'
 alias_end='# <<< fclean: alias <<<'
 
 # El bloqueo local también funciona cuando la cuota del home está agotada.
-resumed_clean=false
-if [[ $mode != --dry-run && $mode != --prepare-env ]]; then
+acquire_session_lock() {
+    case $mode in
+        --dry-run|--prepare-env|--kept-list) return 0 ;;
+    esac
     runtime=${XDG_RUNTIME_DIR:-/run/user/$UID}
     [[ -d $runtime && -O $runtime && ! -L $runtime ]] || die 'No se encuentra el directorio de ejecución de la sesión.'
     lock="$runtime/42-fclean.lock"
@@ -69,8 +102,7 @@ if [[ $mode != --dry-run && $mode != --prepare-env ]]; then
         exec 9>>"$lock"
     fi
     flock -n 9 || die 'Ya hay otra ejecución de fclean o no se pudo tomar el bloqueo.'
-fi
-unset FCLEAN_UPDATED_PID
+}
 
 clean_update_target() {
     local source=$1 dir=${1%/*} checksum target initial
@@ -138,23 +170,25 @@ update_clean_copy() (
     $changed
 )
 
-if [[ $mode == --clean ]] && ! $resumed_clean; then
+update_before_clean() {
+    local source_script update_target updated=false
     if ! command -v curl >/dev/null; then
         notice 'curl no está disponible. Se continúa la limpieza con la copia actual.'
-    elif source_script=$(realpath -e -- "${BASH_SOURCE[0]}") && update_target=$(clean_update_target "$source_script"); then
-        updated=false
-        if update_clean_copy "$update_target"; then
-            updated=true
-            notice 'fclean actualizado desde main.'
-        elif [[ $? == 2 ]]; then
-            notice 'No se pudo actualizar fclean. Se continúa con la copia disponible.'
-        fi
-        if $updated || { [[ $update_target != "$source_script" ]] &&
-                         ! cmp -s -- "$source_script" "$update_target" && valid_update "$update_target"; }; then
-            FCLEAN_UPDATED_PID="$$" exec /bin/bash -- "$update_target" --clean
-        fi
+        return 0
     fi
-fi
+    source_script=$(realpath -e -- "${BASH_SOURCE[0]}") || return 0
+    update_target=$(clean_update_target "$source_script") || return 0
+    if update_clean_copy "$update_target"; then
+        updated=true
+        notice 'fclean actualizado desde main.'
+    elif [[ $? == 2 ]]; then
+        notice 'No se pudo actualizar fclean. Se continúa con la copia disponible.'
+    fi
+    if $updated || { [[ $update_target != "$source_script" ]] &&
+                     ! cmp -s -- "$source_script" "$update_target" && valid_update "$update_target"; }; then
+        FCLEAN_UPDATED_PID="$$" exec /bin/bash -- "$update_target" --clean
+    fi
+}
 
 has_legacy_block() {
     [[ -f $1 ]] || return 1
@@ -163,7 +197,9 @@ has_legacy_block() {
 
 write_zsh_alias() {
     local command
-    printf -v command '/bin/bash %q' "$1"
+    printf -v command '() { FCLEAN_RELOAD_ZSH=1 /bin/bash %q "$@" || return $?; ' "$1"
+    command+='if [[ $# == 1 && $1 == --alias ]]; then set --; builtin source "${ZDOTDIR:-$HOME}/.zshrc"; '
+    command+='elif [[ $# == 1 && $1 == --funinstall ]]; then builtin unalias fclean; fi; }'
     printf 'alias fclean=%q\n' "$command"
 }
 
@@ -223,27 +259,12 @@ rotate_zsh_backups() {
     done
 }
 
-update_zshrc() (
-    local action=$1 file=$2 input=/dev/null tmp snapshot='' backup='' block='' alias_line
-    [[ $file == /* ]] || die 'ZDOTDIR debe ser una ruta absoluta.'
-    if [[ ( $action == uninstall || $action == funinstall ) && ! -e $file ]]; then return 0; fi
-    if present "$file"; then
-        [[ -f $file ]] || die "Ruta de configuración inesperada: $file"
-        file=$(realpath -e -- "$file")
-        input=$file
-        if [[ $action == uninstall ]] && ! grep -Fxq -e "$env_begin" -e "$env_end" \
-            -e "$alias_begin" -e "$alias_end" -- "$file"; then return 0; fi
-        if [[ $action == funinstall ]] && ! grep -Fxq -e "$env_begin" -e "$env_end" \
-            -e "$alias_begin" -e "$alias_end" -e "$begin" -e "$end" -- "$file"; then return 0; fi
-    else
-        mkdir -p -- "${file%/*}"
+render_zshrc() {
+    local action=$1 input=$2 block='' alias_line
+    if [[ $action == install || $action == alias ]]; then
+        block=$(write_zsh_block "$action") || return 1
     fi
-    # Solo rota las copias presentes al empezar, también si otro puesto escribe en el mismo home.
-    local -a previous=("${file}.antes-de-fclean."????????)
-    tmp=$(mktemp -- "${file}.fclean.XXXXXXXX")
-    trap 'rm -f -- "$tmp"; if [[ -n $snapshot ]]; then rm -f -- "$snapshot"; fi' EXIT
-    if [[ $action == install || $action == alias ]]; then block=$(write_zsh_block "$action"); fi
-    alias_line=$(write_zsh_alias "$installed")
+    alias_line=$(write_zsh_alias "$installed") || return 1
     FCLEAN_ZSH_BLOCK="$block" FCLEAN_ZSH_ALIAS="$alias_line" awk -v action="$action" -v old="$begin" -v oldEnd="$end" \
         -v new="$env_begin" -v newEnd="$env_end" -v aliasBegin="$alias_begin" -v aliasEnd="$alias_end" '
             $0 == new || $0 == aliasBegin || (action != "uninstall" && $0 == old) {
@@ -278,7 +299,29 @@ update_zshrc() (
                 if (inside) exit 2
                 if ((action == "install" || action == "alias") && !written) print ENVIRON["FCLEAN_ZSH_BLOCK"]
             }
-        ' "$input" > "$tmp" || die "Marcadores incompletos o repetidos en $file"
+        ' "$input"
+}
+
+update_zshrc() (
+    local action=$1 file=$2 input=/dev/null tmp snapshot='' backup=''
+    [[ $file == /* ]] || die 'ZDOTDIR debe ser una ruta absoluta.'
+    if [[ ( $action == uninstall || $action == funinstall ) && ! -e $file ]]; then return 0; fi
+    if present "$file"; then
+        [[ -f $file ]] || die "Ruta de configuración inesperada: $file"
+        file=$(realpath -e -- "$file")
+        input=$file
+        if [[ $action == uninstall ]] && ! grep -Fxq -e "$env_begin" -e "$env_end" \
+            -e "$alias_begin" -e "$alias_end" -- "$file"; then return 0; fi
+        if [[ $action == funinstall ]] && ! grep -Fxq -e "$env_begin" -e "$env_end" \
+            -e "$alias_begin" -e "$alias_end" -e "$begin" -e "$end" -- "$file"; then return 0; fi
+    else
+        mkdir -p -- "${file%/*}"
+    fi
+    # Solo rota las copias presentes al empezar, también si otro puesto escribe en el mismo home.
+    local -a previous=("${file}.antes-de-fclean."????????)
+    tmp=$(mktemp -- "${file}.fclean.XXXXXXXX")
+    trap 'rm -f -- "$tmp"; if [[ -n $snapshot ]]; then rm -f -- "$snapshot"; fi' EXIT
+    render_zshrc "$action" "$input" > "$tmp" || die "Marcadores incompletos o repetidos en $file"
     if [[ -f $file ]]; then
         if cmp -s -- "$file" "$tmp"; then
             if [[ $action != funinstall ]]; then rotate_zsh_backups '' "${previous[@]}"; fi
@@ -303,6 +346,133 @@ update_zshrc() (
         rotate_zsh_backups "$backup" "${previous[@]}"
     fi
     printf 'Configuración de Zsh actualizada en %s\n' "$file"
+)
+
+# Protege también montajes bind, que pueden tener el mismo número de dispositivo.
+read_mounts() {
+    local target
+    while read -r _ _ _ _ target _; do
+        printf -v target '%b' "$target"
+        mounts+=("$target")
+    done < /proc/self/mountinfo
+}
+
+disposable_fclean_clone() (
+    local root=$1 url branch ref history changes path resolved
+    [[ -d $root/.git && ! -L $root/.git && -O $root && -O $root/.git ]] || return 1
+    for path in "$home" "$installed" "$zshrc" "$runtime"; do
+        resolved=$(realpath -m -- "$path") || return 1
+        [[ $path != "$root" && $path != "$root/"* && $resolved != "$root" && $resolved != "$root/"* ]] || return 1
+    done
+    for path in "${mounts[@]}"; do
+        [[ $path != "$root" && $path != "$root/"* ]] || return 1
+    done
+    # Las consultas deben describir este clon, incluso si se invocó fclean desde otro repositorio.
+    for path in "${!GIT_@}"; do unset "$path"; done
+    cd -P -- "$root" || return 1
+    [[ $(git remote) == origin ]] || return 1
+    url=$(git config --local --get-all remote.origin.url) || return 1
+    case ${url%/} in
+        https://github.com/*) path=${url#https://github.com/} ;;
+        ssh://git@github.com/*) path=${url#ssh://git@github.com/} ;;
+        git@github.com:*) path=${url#git@github.com:} ;;
+        *) return 1 ;;
+    esac
+    path=${path%/}
+    [[ ${path,,} == aimarr201/fclean || ${path,,} == aimarr201/fclean.git ]] || return 1
+    branch=$(git symbolic-ref --quiet --short HEAD) || return 1
+    [[ $(git for-each-ref --format='%(refname:short)' refs/heads) == "$branch" ]] || return 1
+    ref=$(git rev-parse --verify "refs/remotes/origin/$branch") || return 1
+    [[ $(git rev-parse HEAD) == "$ref" ]] || return 1
+    # Git puede omitir el usuario SSH de la URL que registra en el reflog.
+    history=$(git reflog show --format='%H %gs' HEAD) || return 1
+    [[ $history == "$ref clone: from $url" || $history == "$ref clone: from ${url/git@github.com/github.com}" ]] || return 1
+    # Un clon recién creado no contiene árboles de trabajo adicionales, operaciones pendientes ni archivos personales en .git.
+    shopt -s dotglob
+    for path in .git/*; do
+        case ${path##*/} in
+            HEAD|branches|config|description|hooks|index|info|logs|objects|packed-refs|refs|shallow) ;;
+            *) return 1 ;;
+        esac
+    done
+    changes=$(git for-each-ref --format='%(refname)') || return 1
+    while IFS= read -r path; do
+        case $path in
+            "refs/heads/$branch"|refs/remotes/origin/*|refs/tags/*) ;;
+            *) return 1 ;;
+        esac
+    done <<< "$changes"
+    # Las etiquetas de un clon nuevo están empaquetadas. Una etiqueta local también cuenta como trabajo propio.
+    for path in .git/refs/tags/* .git/hooks/* .git/info/*; do
+        [[ $path == .git/hooks/*.sample || $path == .git/info/exclude ]] || return 1
+    done
+    git ls-files --error-unmatch -- fclean >/dev/null || return 1
+    changes=$(git -c core.fsmonitor=false -c core.fileMode=true status --porcelain --untracked-files=all --ignored --ignore-submodules=none) || return 1
+    [[ -z $changes ]] || return 1
+    changes=$(git ls-files -v) || return 1
+    while IFS= read -r path; do [[ $path == 'H '* ]] || return 1; done <<< "$changes"
+)
+
+install_alias() (
+    local entry=${BASH_SOURCE[0]} dir=${installed%/*} source parent path tmp='' identity retiring
+    parent=$(cd -P -- "$(dirname -- "$entry")" && pwd -P)
+    source=$parent/${entry##*/}
+    identity=$(stat -c '%d:%i:%z' -- "$source")
+    [[ ! -L $dir ]] || die "La carpeta de instalación es un enlace: $dir"
+    mkdir -p -- "$dir"
+    if ! present "$installed"; then
+        tmp=$(mktemp -- "$dir/.instalacion.XXXXXXXX")
+        trap 'rm -f -- "$tmp"' EXIT
+        cp -- "$source" "$tmp"
+        valid_update "$tmp" || die 'La copia del script no es válida.'
+        mv -nT -- "$tmp" "$installed"
+    fi
+    valid_update "$installed" || die "El destino no es una copia válida de fclean: $installed"
+    update_zshrc alias "$zshrc"
+    printf 'Alias fclean configurado para %s.\n' "$installed"
+    if [[ ${FCLEAN_RELOAD_ZSH:-} != 1 ]]; then
+        printf 'Para activarlo en la Zsh actual, ejecuta: source %q\n' "$zshrc"
+    fi
+    [[ $source != "$(realpath -e -- "$installed")" ]] || return 0
+    if [[ ! -O $source || $(stat -c '%d:%i:%z' -- "$source") != "$identity" ]] || ! cmp -s -- "$source" "$installed"; then
+        notice "Se conserva el origen porque tiene otro propietario o su contenido difiere de la copia instalada: $source"
+        return 0
+    fi
+    # Busca también .git sin Git disponible: un fallo de detección no convierte un proyecto en una descarga suelta.
+    path=$parent
+    while [[ ! -f $path/.git && ! -L $path/.git && ! -e $path/.git/HEAD &&
+             ! ( -d $path/.git && ! -x $path/.git ) &&
+             ! ( -d $path/objects && -d $path/refs && -f $path/HEAD ) ]]; do
+        if [[ $path == / ]]; then
+            if [[ $(stat -c '%d:%i:%z' -- "$source") != "$identity" ]]; then
+                notice "El archivo de origen cambió durante la instalación: $source"
+                return 0
+            fi
+            rm -f -- "$source"
+            printf 'Archivo de descarga retirado: %s\n' "$source"
+            return 0
+        fi
+        path=$(dirname -- "$path")
+    done
+    if [[ $source == "$path/fclean" && ! -L $source ]] && disposable_fclean_clone "$path"; then
+        # Revalida en una carpeta privada. Otra descarga puede ocupar el nombre original mientras tanto.
+        retiring=$(mktemp -d -- "${path%/*}/.fclean-clon.XXXXXXXX")
+        if ! mv -T -- "$path" "$retiring/clon"; then
+            rmdir -- "$retiring"
+            die "No se pudo retirar el clon: $path"
+        fi
+        if disposable_fclean_clone "$retiring/clon" && cmp -s -- "$retiring/clon/fclean" "$installed"; then
+            rm -rf --one-file-system -- "$retiring/clon"
+            printf 'Clon de fclean retirado: %s\n' "$path"
+        else
+            mv -nT -- "$retiring/clon" "$path" && [[ ! -d $retiring/clon ]] ||
+                die "El clon cambió. Sus archivos están en $retiring/clon"
+            notice "Se conserva el clon porque cambió durante la instalación: $path"
+        fi
+        rmdir -- "$retiring"
+    else
+        notice "Se conserva el repositorio de origen: $path"
+    fi
 )
 
 install_autostart() (
@@ -332,30 +502,15 @@ install_autostart() (
     printf 'Inicio automático instalado en %s\n' "$desktop"
 )
 
-case $mode in
-    --alias)
-        update_zshrc alias "$zshrc"
-        printf 'Alias fclean configurado para %s. Abre una nueva terminal Zsh para usarlo.\n' "$installed"
-        exit 0 ;;
-    --install) install_autostart; exit 0 ;;
-    --uninstall)
-        if present "$desktop"; then
-            [[ -f $desktop && ! -L $desktop ]] && grep -Fxq -- "$marker" "$desktop" ||
-                die "La entrada $desktop no pertenece a fclean."
-        fi
-        update_zshrc uninstall "$zshrc"
-        if [[ $zshrc != "$HOME/.zshrc" ]]; then update_zshrc uninstall "$HOME/.zshrc"; fi
-        if present "$desktop"; then rm -- "$desktop"; fi
-        printf 'Inicio automático desactivado.\n'
-        exit 0 ;;
-esac
-
-# Protege también montajes bind, que pueden tener el mismo número de dispositivo.
-mounts=()
-while read -r _ _ _ _ target _; do
-    printf -v target '%b' "$target"
-    mounts+=("$target")
-done < /proc/self/mountinfo
+remove_autostart() {
+    if present "$desktop"; then
+        [[ -f $desktop && ! -L $desktop ]] && grep -Fxq -- "$marker" "$desktop" ||
+            die "La entrada $desktop no pertenece a fclean."
+    fi
+    update_zshrc "$1" "$zshrc"
+    if [[ $zshrc != "$HOME/.zshrc" ]]; then update_zshrc "$1" "$HOME/.zshrc"; fi
+    if present "$desktop"; then rm -- "$desktop"; fi
+}
 
 plain_directory() {
     local root=$1 dir=$2 mount
@@ -378,45 +533,225 @@ app_closed() {
     fi
 }
 
-# Examina los archivos como datos, sin ejecutar el intérprete del entorno.
-inspect_home_venvs() {
-    python3 -IS - "${1:-$home}" "$mode" "${mounts[@]}" <<'PY'
-import collections
+# La CLI y los dos recorridos de limpieza consultan el mismo registro de proyectos.
+write_venv_policy() {
+    cat <<'VENV_POLICY'
 import fcntl
-import functools
-import hashlib
 import json
 import os
-import re
-import shutil
 import stat
-import subprocess
 import sys
 import tempfile
+from pathlib import Path
+
+user_home = Path.home().resolve()
+registry = Path(os.environ.get("XDG_CONFIG_HOME") or user_home / ".config") / "fclean/protected-projects.json"
+
+def migrated_project(path):
+    # Las migraciones dejan un enlace en la ruta que pudo registrarse antes del traslado.
+    for relative in (".cache", ".vscode/extensions"):
+        source = str(user_home / relative)
+        if path == source or path.startswith(source + "/"):
+            destination = os.path.join(os.path.realpath(user_home / "sgoinfre"), os.environ["USER"], relative)
+            if os.path.realpath(source) == destination:
+                return destination + path[len(source):]
+    return path
+
+def registered_locations(projects):
+    locations = {}
+    for project in sorted(projects):
+        locations.setdefault(migrated_project(project), project)
+    return locations
+
+def read_projects(*, physical=False):
+    try:
+        if registry.parent.is_symlink():
+            raise ValueError("la carpeta de configuración es un enlace")
+        try:
+            fd = os.open(registry, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return set()
+        with os.fdopen(fd, encoding="utf-8") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                raise ValueError("se esperaba un archivo propio")
+            entries = json.load(stream)
+        if not isinstance(entries, list) or any(
+                not isinstance(p, str) or not os.path.isabs(p) or os.path.normpath(p) != p
+                or "\0" in p or Path(p) in (user_home, *user_home.parents) for p in entries):
+            raise ValueError("se esperaba una lista de rutas absolutas de proyectos")
+        return set(registered_locations(entries)) if physical else set(entries)
+    except (ValueError, OSError) as exc:
+        raise SystemExit(f"No se puede leer el registro {str(registry)!r}: {exc}")
+
+def project_root(directory, *, search_python_parents):
+    start = Path(directory)
+    manifest = loose_python = None
+    for candidate in (start, *start.parents):
+        if candidate == user_home or candidate in user_home.parents:
+            break
+        git = candidate / ".git"
+        if (git / "HEAD").is_file() or git.is_file():
+            return str(candidate)
+        if manifest is None and any((candidate / name).is_file() for name in
+                ("pyproject.toml", "requirements.txt", "Pipfile", "setup.py", "setup.cfg")):
+            manifest = str(candidate)
+        if not manifest and not loose_python and (search_python_parents or candidate == start):
+            if any(p.suffix == ".py" and p.is_file() for p in candidate.iterdir()):
+                loose_python = str(candidate)
+    return manifest or loose_python
+
+def protection_reason(path, projects):
+    directory = Path(path)
+    for parent in (directory, *directory.parents):
+        if parent == user_home or parent in user_home.parents:
+            break
+        if str(parent) in projects:
+            return f"proyecto registrado {str(parent)!r}"
+    return None
+
+def confirm_venv(path, reason):
+    # Otros recorridos leerán las siguientes respuestas del mismo descriptor.
+    with os.fdopen(os.dup(0), "rb", buffering=0) as answers:
+        while True:
+            print(f"¿Borrar el venv protegido {path!r} ({reason})? [y/N] ", end="", file=sys.stderr, flush=True)
+            choice = answers.readline().strip().lower()
+            if not answers.isatty():
+                print(file=sys.stderr)
+            if choice == b"y":
+                return True
+            if choice in (b"", b"n"):
+                return False
+            print("Responde y o n.", file=sys.stderr)
+VENV_POLICY
+}
+
+venv_python() {
+    local body
+    body=$(cat) || return 1
+    python3 -IS -c "$venv_policy"$'\n'"$body" "$@" <&"${venv_input:-0}"
+}
+
+manage_projects() {
+    local venv_policy
+    venv_policy=$(write_venv_policy)
+    venv_python "$mode" "$1" <<'PROJECT_REGISTRY'
+def select_project(mode, target, stored):
+    # Permite retirar una ruta registrada aunque el proyecto ya no exista.
+    path = Path(target).resolve()
+    if mode == "--unkeep":
+        original = os.path.abspath(target)
+        if original in stored:
+            return original
+        if not path.exists():
+            return str(path)
+    if path.is_dir():
+        if str(path) in registered_locations(stored):
+            return str(path)
+        project = project_root(path, search_python_parents=True)
+        if project:
+            return project
+    raise ValueError(f"no se ha encontrado un proyecto Git o Python en {str(path)!r}")
+
+def save_projects(updated):
+    with tempfile.NamedTemporaryFile(mode="w", dir=registry.parent, prefix=".protected-projects.",
+                                     encoding="utf-8", delete=False) as tmp:
+        try:
+            json.dump(sorted(updated), tmp, indent=2)
+            tmp.write("\n")
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.replace(tmp.name, registry)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+def update_registered_project(mode, project):
+    if registry.parent.is_symlink():
+        raise ValueError("la carpeta de configuración es un enlace")
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    # El home puede ser compartido entre puestos con distintos XDG_RUNTIME_DIR.
+    fd = os.open(registry.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "rb+") as lock:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise ValueError("bloqueo del registro inesperado")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        projects = read_projects()
+        location = migrated_project(project)
+        locations = registered_locations(projects)
+        if mode == "--keep":
+            locations.setdefault(location, project)
+        else:
+            locations.pop(location, None)
+        updated = set(locations.values())
+        if updated != projects:
+            save_projects(updated)
+
+def manage_registration(mode, target):
+    stored = read_projects()
+    if mode == "--kept-list":
+        projects = registered_locations(stored)
+        if not projects:
+            print("No hay proyectos protegidos.")
+        for project in sorted(projects.values()):
+            suffix = "" if os.path.isdir(project) else " (ruta ausente)"
+            print(f"{project!r}{suffix}")
+        return
+    project = select_project(mode, target, stored)
+    if mode == "--keep" or stored:
+        update_registered_project(mode, project)
+    action = "Proyecto protegido" if mode == "--keep" else "Proyecto sin protección en el registro"
+    print(f"{action}: {project!r}")
+
+try:
+    manage_registration(*sys.argv[1:])
+except (OSError, ValueError, RuntimeError) as exc:
+    sys.exit(f"No se pudo modificar la protección: {exc}")
+PROJECT_REGISTRY
+}
+
+# Examina los archivos como datos, sin ejecutar el intérprete del entorno.
+inspect_home_venvs() {
+    venv_python "${1:-$home}" "$mode" "${sgo_root:-}" "${mounts[@]}" <<'VENV_SCAN'
+import collections
+import functools
+import hashlib
+import re
+import shutil
+import subprocess
 import time
 
-home, mode = sys.argv[1:3]
+home, mode, sgo_root = sys.argv[1:4]
 force = mode == "--fclean"
 removing_tracking = mode == "--funinstall"
 scan_failed = False
-mounts = set(sys.argv[3:])
+mounts = set(sys.argv[4:])
 uid = os.getuid()
 device = os.stat(home).st_dev
 pruned = mounts | {os.path.join(home, "sgoinfre"), os.path.join(home, "goinfre")}
+projects = set() if removing_tracking else read_projects(physical=True)
+managed_caches = {os.path.join(home, ".cache")}
+if sgo_root:
+    managed_caches.add(os.path.join(sgo_root, ".cache"))
+if not removing_tracking:
+    pruned.update(managed_caches)
 if force:
     # Algunas extensiones distribuyen su propio intérprete y paquetes Python.
-    pruned.update(os.path.join(home, editor, "extensions") for editor in (
+    managed_caches.update(os.path.join(home, editor, "extensions") for editor in (
         ".vscode", ".vscode-insiders", ".vscode-oss", ".vscode-server", ".vscode-server-insiders",
     ))
+    if sgo_root:
+        managed_caches.add(os.path.join(sgo_root, ".vscode/extensions"))
     if os.environ.get("VSCODE_EXTENSIONS"):
-        pruned.add(os.path.realpath(os.environ["VSCODE_EXTENSIONS"]))
+        managed_caches.add(os.path.realpath(os.environ["VSCODE_EXTENSIONS"]))
+    pruned.update(managed_caches)
 if not force and not removing_tracking:
     pruned.update(os.path.join(home, path) for path in (
-        ".cache", ".local/share/Trash", ".npm/_cacache", ".bun/install/cache",
+        ".local/share/Trash", ".npm/_cacache", ".bun/install/cache",
         ".local/share/pypoetry/venv", ".local/share/pipx", ".local/pipx", ".local/share/uv/tools",
     ))
 venv_entries = {"bin", "include", "lib", "lib64", "share", "etc", "pyvenv.cfg",
-                ".gitignore", ".Python", "CACHEDIR.TAG", ".fclean-keep"}
+                ".gitignore", ".Python", "CACHEDIR.TAG"}
 if force:
     venv_entries.update({"pipx_metadata.json", "uv-receipt.toml", ".lock"})
 cutoff = time.time() - 5 * 24 * 60 * 60
@@ -538,19 +873,6 @@ def venv_site(path, entries):
 def raise_scan_error(exc):
     raise exc
 
-def project_for(path):
-    parent = os.path.dirname(path)
-    nearest = None
-    while parent != home:
-        if os.path.lexists(os.path.join(parent, ".git")):
-            return parent
-        if nearest is None and (any(os.path.isfile(os.path.join(parent, name)) for name in
-                ("pyproject.toml", "requirements.txt", "Pipfile", "setup.py", "setup.cfg"))
-                or (parent == os.path.dirname(path) and any(n.endswith(".py") for n in os.listdir(parent)))):
-            nearest = parent
-        parent = os.path.dirname(parent)
-    return nearest
-
 def trusted_site(path, site):
     current = site
     while current != os.path.dirname(path):
@@ -559,6 +881,56 @@ def trusted_site(path, site):
             return False
         current = os.path.dirname(current)
     return os.path.realpath(path) == path
+
+def remove_tracking_files(site_fd, missing, outdated):
+    # Desactiva el arranque antes de retirar el módulo, sin ejecutar el venv.
+    for name in reversed(list(managed)):
+        if name not in missing:
+            os.unlink(name, dir_fd=site_fd)
+    for name in os.listdir(site_fd):
+        check_session_token(site_fd, name, uninstall=True)
+    try:
+        cache_fd = os.open("__pycache__", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=site_fd)
+    except FileNotFoundError:
+        return not missing
+    try:
+        cache = os.fstat(cache_fd)
+        if cache.st_uid != uid or cache.st_dev != os.fstat(site_fd).st_dev:
+            raise ValueError("caché de Python con propietario o dispositivo inesperado")
+        removed_cache = False
+        for name in os.listdir(cache_fd):
+            if re.fullmatch(r"_fclean_venv_usage_v1\.cpython-\d+t?(?:\.opt-\d+)?\.pyc", name):
+                info = os.stat(name, dir_fd=cache_fd, follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode) and info.st_uid == uid:
+                    os.unlink(name, dir_fd=cache_fd)
+                    removed_cache = True
+        empty = removed_cache and not os.listdir(cache_fd)
+    finally:
+        os.close(cache_fd)
+    if empty:
+        os.rmdir("__pycache__", dir_fd=site_fd)
+    return not missing and not outdated
+
+def install_tracking_files(site_fd, missing, outdated):
+    for name in [*outdated, *missing]:  # El módulo se instala antes que el archivo de arranque.
+        fd, temp = tempfile.mkstemp(dir=f"/proc/self/fd/{site_fd}", prefix=".fclean-install-")
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(managed[name])
+            if name in outdated:
+                current = os.stat(name, dir_fd=site_fd, follow_symlinks=False)
+                if not os.path.samestat(current, outdated[name]) or current.st_ctime_ns != outdated[name].st_ctime_ns:
+                    raise ValueError(f"el seguimiento cambió durante la actualización: {name!r}")
+                os.replace(temp, name, dst_dir_fd=site_fd)
+            else:
+                os.link(temp, name, dst_dir_fd=site_fd)
+        finally:
+            try:
+                os.unlink(temp)
+            except FileNotFoundError:
+                pass
+    if outdated:
+        os.utime(startup, dir_fd=site_fd, follow_symlinks=False)
 
 def tracking_files(site_fd, create, remove):
     missing = []
@@ -581,52 +953,9 @@ def tracking_files(site_fd, create, remove):
             else:
                 raise ValueError(f"archivo de seguimiento ajeno o modificado: {name!r}")
     if remove:
-        # Desactiva el arranque antes de retirar el módulo, sin ejecutar el venv.
-        for name in reversed(list(managed)):
-            if name not in missing:
-                os.unlink(name, dir_fd=site_fd)
-        for name in os.listdir(site_fd):
-            check_session_token(site_fd, name, uninstall=True)
-        try:
-            cache_fd = os.open("__pycache__", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=site_fd)
-        except FileNotFoundError:
-            return not missing
-        try:
-            cache = os.fstat(cache_fd)
-            if cache.st_uid != uid or cache.st_dev != os.fstat(site_fd).st_dev:
-                raise ValueError("caché de Python con propietario o dispositivo inesperado")
-            removed_cache = False
-            for name in os.listdir(cache_fd):
-                if re.fullmatch(r"_fclean_venv_usage_v1\.cpython-\d+t?(?:\.opt-\d+)?\.pyc", name):
-                    info = os.stat(name, dir_fd=cache_fd, follow_symlinks=False)
-                    if stat.S_ISREG(info.st_mode) and info.st_uid == uid:
-                        os.unlink(name, dir_fd=cache_fd)
-                        removed_cache = True
-            empty = removed_cache and not os.listdir(cache_fd)
-        finally:
-            os.close(cache_fd)
-        if empty:
-            os.rmdir("__pycache__", dir_fd=site_fd)
-    elif create:
-        for name in [*outdated, *missing]:  # El módulo se instala antes que el archivo de arranque.
-            fd, temp = tempfile.mkstemp(dir=f"/proc/self/fd/{site_fd}", prefix=".fclean-install-")
-            try:
-                with os.fdopen(fd, "wb") as stream:
-                    stream.write(managed[name])
-                if name in outdated:
-                    current = os.stat(name, dir_fd=site_fd, follow_symlinks=False)
-                    if not os.path.samestat(current, outdated[name]) or current.st_ctime_ns != outdated[name].st_ctime_ns:
-                        raise ValueError(f"el seguimiento cambió durante la actualización: {name!r}")
-                    os.replace(temp, name, dst_dir_fd=site_fd)
-                else:
-                    os.link(temp, name, dst_dir_fd=site_fd)
-            finally:
-                try:
-                    os.unlink(temp)
-                except FileNotFoundError:
-                    pass
-        if outdated:
-            os.utime(startup, dir_fd=site_fd, follow_symlinks=False)
+        return remove_tracking_files(site_fd, missing, outdated)
+    if create:
+        install_tracking_files(site_fd, missing, outdated)
     return not missing and not outdated
 
 def check_tracking(site, create=False, remove=False):
@@ -753,7 +1082,7 @@ def project_quiet(project, env, staging=None):
             last = max(info.st_mtime, info.st_ctime)
             if stat.S_ISREG(info.st_mode) and name not in {"pyvenv.cfg", module, startup}:
                 last = max(last, info.st_atime)
-            if item in mounts or info.st_dev != device or name == ".fclean-keep" or last > cutoff:
+            if item in mounts or info.st_dev != device or last > cutoff:
                 return False
     return True
 
@@ -762,13 +1091,14 @@ def eligible_size(path, site, moved=False):
     metadata = {os.path.join(path, "pyvenv.cfg"), *(os.path.join(site, n) for n in managed)}
     links = collections.Counter()
     blocks = 0
+    env_device = os.lstat(path).st_dev
     for base, dirs, files in os.walk(path, onerror=raise_scan_error, followlinks=False):
         if base != path and {".git", ".hg", ".svn", "conda-meta", "pyvenv.cfg"}.intersection(dirs + files):
             return None
         for name in ([None] if base == path else []) + dirs + files:
             child = os.path.join(base, name) if name is not None else base
             info = os.lstat(child)
-            if info.st_uid != uid or info.st_dev != device or child in mounts or (name or "").startswith(".nfs") or name == ".fclean-keep":
+            if info.st_uid != uid or info.st_dev != env_device or child in mounts or (name or "").startswith(".nfs"):
                 return None
             if not force:
                 # El rename final cambia el ctime de la raíz aunque su contenido sea idéntico.
@@ -799,24 +1129,11 @@ def contains_mount(path):
                 return True
     return False
 
-def keep_in_ancestors(path):
-    parent = os.path.dirname(path)
-    while parent != home and parent != os.path.dirname(parent):
-        try:
-            os.lstat(os.path.join(parent, ".fclean-keep"))
-            return True
-        except FileNotFoundError:
-            pass
-        parent = os.path.dirname(parent)
-    return False
-
 def inactive_project(path, site):
-    project = project_for(path)
+    project = project_root(os.path.dirname(path), search_python_parents=False)
     if not project:
         if mode == "--dry-run":
             print(f"Venv conservado sin proyecto identificable: {path!r}", file=sys.stderr)
-        return
-    if os.path.lexists(os.path.join(path, ".fclean-keep")) or keep_in_ancestors(path):
         return
     if not check_tracking(site, mode == "--clean"):
         action = "Seguimiento iniciado" if mode == "--clean" else "Se iniciaría el seguimiento"
@@ -829,6 +1146,31 @@ def inactive_project(path, site):
         return
     return project
 
+def remove_venv(path, site, identity, project, confirmed):
+    # Apartar el directorio permite verificar su identidad antes del borrado.
+    parent = os.path.dirname(path)
+    staging = tempfile.mkdtemp(prefix=".fclean-venv-", dir=parent)
+    moved = os.path.join(staging, "venv")
+    try:
+        os.rename(path, moved)
+        moved_site = os.path.join(moved, os.path.relpath(site, path))
+        if (not os.path.samestat(identity, os.lstat(moved)) or contains_mount(moved) or
+                not trusted_site(moved, moved_site) or not set(os.listdir(moved)) <= venv_entries or
+                eligible_size(moved, moved_site, moved=True) is None or
+                (not confirmed and protection_reason(path, read_projects(physical=True)))):
+            raise ValueError("el entorno cambió durante la limpieza")
+        if not force and (not project_quiet(project, path, staging) or not check_tracking(moved_site) or
+                os.stat(os.path.join(moved_site, startup)).st_mtime > cutoff):
+            raise ValueError("el seguimiento o el proyecto cambió durante la limpieza")
+        shutil.rmtree(moved)
+    finally:
+        if os.path.lexists(moved):
+            subprocess.run(["mv", "-nT", "--", moved, path], check=False)
+            if os.path.lexists(moved):
+                print(f"Original de recuperación: {moved!r}", file=sys.stderr)
+        if not os.path.lexists(moved):
+            os.rmdir(staging)
+
 def process_venv(path, site, identity):
     global scan_failed
     if not trusted_site(path, site):
@@ -840,7 +1182,12 @@ def process_venv(path, site, identity):
     if removing_tracking:
         check_tracking(site, remove=True)
         return
-    if force and keep_in_ancestors(path):
+    if not os.path.samestat(identity, os.lstat(path)):
+        return
+    reason = protection_reason(path, projects)
+    if reason and not force:
+        if mode == "--dry-run":
+            print(f"Venv protegido {path!r}: {reason}.", file=sys.stderr)
         return
     project = None if force else inactive_project(path, site)
     if not force and not project:
@@ -848,29 +1195,11 @@ def process_venv(path, site, identity):
     size = eligible_size(path, site)
     if size is None:
         return
+    confirmed = bool(reason and force and confirm_venv(path, reason))
+    if reason and not confirmed:
+        return
     if mode in ("--clean", "--fclean"):
-        # Apartar el directorio permite verificar su identidad antes del borrado.
-        parent = os.path.dirname(path)
-        staging = tempfile.mkdtemp(prefix=".fclean-venv-", dir=parent)
-        moved = os.path.join(staging, "venv")
-        try:
-            os.rename(path, moved)
-            moved_site = os.path.join(moved, os.path.relpath(site, path))
-            if (not os.path.samestat(identity, os.lstat(moved)) or contains_mount(moved) or
-                    not trusted_site(moved, moved_site) or not set(os.listdir(moved)) <= venv_entries or
-                    eligible_size(moved, moved_site, moved=True) is None or keep_in_ancestors(path)):
-                raise ValueError("el entorno cambió durante la limpieza")
-            if not force and (not project_quiet(project, path, staging) or not check_tracking(moved_site) or
-                    os.stat(os.path.join(moved_site, startup)).st_mtime > cutoff):
-                raise ValueError("el seguimiento o el proyecto cambió durante la limpieza")
-            shutil.rmtree(moved)
-        finally:
-            if os.path.lexists(moved):
-                subprocess.run(["mv", "-nT", "--", moved, path], check=False)
-                if os.path.lexists(moved):
-                    print(f"Original de recuperación: {moved!r}", file=sys.stderr)
-            if not os.path.lexists(moved):
-                os.rmdir(staging)
+        remove_venv(path, site, identity, project, confirmed)
     reason = "venv, limpieza manual" if force else "venv y proyecto sin actividad observable durante 5 días"
     print(f"{size}\t{path!r} ({reason})")
 
@@ -879,10 +1208,30 @@ def scan_error(exc):
     scan_failed = True
     print(f"Se omite la búsqueda de venvs en {exc.filename!r}: {exc.strerror}", file=sys.stderr)
 
-for path, dirs, files in os.walk(home, onerror=scan_error, followlinks=False):
+def project_directories():
+    visited = set()
+    roots = [home]
+    if force or mode == "--dry-run":
+        roots.extend(sorted(projects))
+    for root in roots:
+        if root in visited or not os.path.isdir(root) or os.path.realpath(root) != root:
+            continue
+        if root != home and any(root == cache or root.startswith(cache + "/") for cache in managed_caches):
+            continue  # Estas rutas ya tienen sus propias reglas de limpieza.
+        try:
+            root_device = os.stat(root).st_dev
+        except OSError as exc:
+            scan_error(exc)
+            continue
+        for path, dirs, files in os.walk(root, onerror=scan_error, followlinks=False):
+            if path in projects:
+                visited.add(path)
+            yield path, dirs, files, root_device
+
+for path, dirs, files, root_device in project_directories():
     try:
         entry = os.lstat(path)
-        if not stat.S_ISDIR(entry.st_mode) or entry.st_dev != device or entry.st_uid != uid:
+        if not stat.S_ISDIR(entry.st_mode) or entry.st_dev != root_device or entry.st_uid != uid:
             dirs.clear()
             continue
         if force and os.path.basename(os.path.dirname(path)) == "extensions" and "package.json" in files:
@@ -909,12 +1258,12 @@ for path, dirs, files in os.walk(home, onerror=scan_error, followlinks=False):
         dirs.clear()
 if removing_tracking and scan_failed:
     sys.exit(1)
-PY
+VENV_SCAN
 }
 
 # Solo retira archivos conocidos de la instalación y sus copias auxiliares.
 uninstall_files() {
-    python3 -IS - "$1" "$installed" "$runtime" "$zshrc" "$HOME/.zshrc" "${mounts[@]}" <<'PY'
+    python3 -IS - "$1" "$installed" "$runtime" "$zshrc" "$HOME/.zshrc" "${mounts[@]}" <<'UNINSTALL_FILES'
 import glob
 import os
 import re
@@ -954,8 +1303,9 @@ def check_directory(path, *, installation=False):
             if re.fullmatch(r"\.fclean-update\.[A-Za-z0-9]{8}", name):
                 check_directory(child)
                 continue
-            known = name in {"fclean", "fclean.etag", "fclean.update.lock"} or re.fullmatch(
-                r"\.instalacion\.[A-Za-z0-9]{8}", name)
+            known = name in {"fclean", "fclean.etag", "fclean.update.lock",
+                             "protected-projects.json", "protected-projects.lock"} or re.fullmatch(
+                r"\.instalacion\.[A-Za-z0-9]{8}|\.protected-projects\.[a-z0-9_]{8}", name)
         else:
             known = name in {"script", "request", "etag", "state"}
         if not known or not stat.S_ISREG(entry.st_mode):
@@ -1009,18 +1359,14 @@ try:
 except (OSError, ValueError) as exc:
     print(f"No se pudo completar la desinstalación de fclean: {exc}", file=sys.stderr)
     sys.exit(1)
-PY
+UNINSTALL_FILES
 }
 
 # Vacía el contenido desde el directorio ya validado. Las operaciones relativas
 # al descriptor evitan seguir un enlace si una entrada cambia durante el recorrido.
 clean_contents() {
-    python3 -IS - "$mode" "$@" <<'PY'
+    venv_python "$mode" "$@" <<'CACHE_CLEANUP'
 import errno
-import json
-import os
-import stat
-import sys
 
 apply = sys.argv[1] in ("--clean", "--fclean")
 root = sys.argv[2]
@@ -1035,43 +1381,77 @@ keep = {"huggingface/token", "huggingface/stored_tokens"}
 flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 markers = {".git", ".hg", ".svn", "pyvenv.cfg", "conda-meta"}
 uid = os.getuid()
-files = blocks = directories = 0
-remaining_links = {}
+projects = read_projects(physical=True)
+decisions = {}
+removable_venvs = {}
+registry_dir = registry.parent.stat() if registry.exists() else None
+
+class CleanupTotals:
+    def __init__(self):
+        self.files = self.directories = self.blocks = 0
+        self.remaining_links = {}
+
+    def record_directory(self, entry):
+        self.directories += 1
+        self.blocks += entry.st_blocks
+
+    def record_file(self, entry):
+        self.files += 1
+        # Bun puede compartir un inodo con node_modules. Solo el último enlace libera los bloques.
+        key = (entry.st_dev, entry.st_ino)
+        left = self.remaining_links.get(key, entry.st_nlink) - 1
+        if left:
+            self.remaining_links[key] = left
+        else:
+            self.remaining_links.pop(key, None)
+            self.blocks += entry.st_blocks
+
+    @property
+    def kib(self):
+        return (self.blocks + 1) // 2
 
 def mount_id(fd):
     with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
         return next(line for line in info if line.startswith("mnt_id:"))
 
-def venv_has_keep(fd, mount):
-    names = os.listdir(fd)
-    if ".fclean-keep" in names:
-        return True
-    for name in names:
-        try:
-            entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            if stat.S_ISDIR(entry.st_mode):
-                child = os.open(name, flags, dir_fd=fd)
-                try:
-                    if os.path.samestat(entry, os.fstat(child)) and mount_id(child) == mount:
-                        if venv_has_keep(child, mount):
-                            return True
-                finally:
-                    os.close(child)
-        except FileNotFoundError:
-            continue
-    return False
-
-def clean(fd, relative, mount, apply):
-    global files, blocks, directories
+def clean(fd, relative, mount, apply, totals, selected=None):
+    confirmed_identity = None
+    if registry_dir and os.path.samestat(registry_dir, os.fstat(fd)):
+        return False
     if obsolete_extensions and not os.access(".", os.W_OK | os.X_OK, dir_fd=fd):
         return False
     names = os.listdir(fd)
-    if "pyvenv.cfg" in names and not (in_trash or obsolete_extensions):
-        if not remove_cached_venvs or venv_has_keep(fd, mount):
+    if selected is not None:
+        # Una extensión que debe conservarse solo permite retirar los venvs confirmados.
+        location = os.readlink(f"/proc/self/fd/{fd}")
+        if location in selected:
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) != selected[location] or "pyvenv.cfg" not in names:
+                return False
+            selected = None
+        elif not any(p.startswith(location + "/") for p in selected):
+            return False
+    if "pyvenv.cfg" in names:
+        path = os.readlink(f"/proc/self/fd/{fd}")
+        reason = protection_reason(path, read_projects(physical=True) if apply else projects)
+        if reason:
+            if not remove_cached_venvs:
+                if sys.argv[1] == "--dry-run":
+                    print(f"Venv protegido {path!r}: {reason}.", file=sys.stderr)
+                return False
+            # Las extensiones obsoletas se comprueban antes de vaciarse.
+            info = os.fstat(fd)
+            key = (path, info.st_dev, info.st_ino)
+            if key not in decisions:
+                decisions[key] = confirm_venv(path, reason)
+            if not decisions[key] or os.readlink(f"/proc/self/fd/{fd}") != path:
+                return False
+            confirmed_identity = key
+        elif not (remove_cached_venvs or in_trash or obsolete_extensions):
             return False
     if guarded and (markers.intersection(names) or {"HEAD", "objects", "refs"}.issubset(names)):
         return False
-    empty = True
+    empty = selected is None
     for name in names:
         if obsolete_extensions and apply and not relative and name == "package.json":
             continue  # Conserva el manifiesto si el recorrido se interrumpe.
@@ -1088,7 +1468,7 @@ def clean(fd, relative, mount, apply):
                 child = os.open(name, flags, dir_fd=fd)
                 try:
                     removable = (os.path.samestat(entry, os.fstat(child))
-                                 and mount_id(child) == mount and clean(child, path, mount, apply))
+                                 and mount_id(child) == mount and clean(child, path, mount, apply, totals, selected))
                     if removable and apply:
                         current = os.stat(name, dir_fd=fd, follow_symlinks=False)
                         if os.path.samestat(entry, current):
@@ -1098,23 +1478,15 @@ def clean(fd, relative, mount, apply):
                 finally:
                     os.close(child)
                 if removable:
-                    directories += 1
-                    blocks += entry.st_blocks
+                    totals.record_directory(entry)
                 else:
                     empty = False
+            elif selected is not None:
+                continue
             elif (not guarded and not obsolete_extensions) or stat.S_ISREG(entry.st_mode) or stat.S_ISLNK(entry.st_mode):
                 if apply:
                     os.unlink(name, dir_fd=fd)
-                files += 1
-                # Bun puede compartir un inodo con un node_modules o con otro
-                # archivo de la caché. Cuenta sus bloques al quitar el último enlace.
-                key = (entry.st_dev, entry.st_ino)
-                left = remaining_links.get(key, entry.st_nlink) - 1
-                if left:
-                    remaining_links[key] = left
-                else:
-                    remaining_links.pop(key, None)
-                    blocks += entry.st_blocks
+                totals.record_file(entry)
             else:
                 empty = False
         except FileNotFoundError:
@@ -1123,6 +1495,9 @@ def clean(fd, relative, mount, apply):
             empty = False
             if exc.errno != errno.ENOTEMPTY:
                 print(f"Se omite {os.path.join(root, path)!r}: {exc.strerror}", file=sys.stderr)
+    if obsolete_extensions and not apply and empty and confirmed_identity:
+        location, dev, ino = confirmed_identity
+        removable_venvs[location] = (dev, ino)
     return empty
 
 def read_extension_json(path, dir_fd=None):
@@ -1180,7 +1555,6 @@ def extension_manifest(fd):
     return f"{identifier}-{version}{suffix}", (identifier, version)
 
 def clean_obsolete(fd, mount, editor_roots):
-    global files, blocks, directories
     try:
         marked = read_extension_json(".obsolete", fd)
     except FileNotFoundError:
@@ -1204,11 +1578,13 @@ def clean_obsolete(fd, mount, editor_roots):
                 key, version = extension_manifest(child)
                 if key.casefold() != name.casefold() or version in versions:
                     continue
-                files = blocks = directories = 0
-                remaining_links.clear()
-                if not clean(child, "", mount, False):
+                preview = CleanupTotals()
+                decisions.clear()
+                removable_venvs.clear()
+                whole_extension = clean(child, "", mount, False, preview)
+                if not whole_extension and not removable_venvs:
                     continue
-                size = (blocks + entry.st_blocks + 1) // 2
+                preview.record_directory(entry)
                 if apply:
                     current = read_extension_json(".obsolete", fd)
                     locations, versions = installed_extensions(fd, editor_roots)
@@ -1216,13 +1592,19 @@ def clean_obsolete(fd, mount, editor_roots):
                             or name.casefold() in locations or version in versions
                             or not os.path.samestat(entry, os.stat(name, dir_fd=fd, follow_symlinks=False))):
                         continue
-                    if not clean(child, "", mount, True):
+                    removed = CleanupTotals()
+                    if not whole_extension:
+                        clean(child, "", mount, True, removed, selected=removable_venvs)
+                        if removed.files or removed.directories:
+                            print(f"{removed.kib}\t{path!r} (venvs confirmados en la extensión)")
+                        continue
+                    if not clean(child, "", mount, True, removed):
                         continue
                     if not os.path.samestat(entry, os.stat(name, dir_fd=fd, follow_symlinks=False)):
                         continue
                     os.unlink("package.json", dir_fd=child)
                     os.rmdir(name, dir_fd=fd)
-                print(f"{size}\t{path!r} (extensión marcada en .obsolete)")
+                print(f"{preview.kib}\t{path!r} (extensión marcada en .obsolete)")
             finally:
                 os.close(child)
         except FileNotFoundError:
@@ -1230,20 +1612,21 @@ def clean_obsolete(fd, mount, editor_roots):
         except (OSError, ValueError) as exc:
             print(f"Se omite {path!r}: {exc}", file=sys.stderr)
 
+totals = CleanupTotals()
 fd = os.open(".", flags)
 try:
     if os.fstat(fd).st_uid == uid:
         if obsolete_extensions:
             clean_obsolete(fd, mount_id(fd), sys.argv[5:])
         else:
-            clean(fd, "", mount_id(fd), apply)
+            clean(fd, "", mount_id(fd), apply, totals)
 except (OSError, ValueError) as exc:
     print(f"Se omite {root!r}: {exc}", file=sys.stderr)
 finally:
     os.close(fd)
-if not obsolete_extensions and (files or directories):
-    print(f"{(blocks + 1) // 2}\t{root!r} ({files} archivos y enlaces, {directories} directorios)")
-PY
+if totals.files or totals.directories:
+    print(f"{totals.kib}\t{root!r} ({totals.files} archivos y enlaces, {totals.directories} directorios)")
+CACHE_CLEANUP
 }
 
 clean_directory() (
@@ -1517,10 +1900,51 @@ check_cache_copy() {
     [[ -z $changes ]] || die "Hay diferencias entre $src y $dst. Se conserva el original."
 }
 
+publish_migration_copy() (
+    local src=$1 dst=$2 staging
+    staging=$(mktemp -d -- "${dst%/*}/.fclean-copia.XXXXXXXX")
+    trap 'rm -rf --one-file-system -- "$staging"' EXIT
+    mkdir -- "$staging/data"
+    if [[ -d $src ]]; then
+        cp -a -- "$src/." "$staging/data/"
+        diff -qr --no-dereference -- "$src" "$staging/data" || die 'La copia no coincide con el original.'
+        chmod 700 -- "$staging/data"
+    fi
+    mv -nT -- "$staging/data" "$dst"
+    [[ ! -d $staging/data ]] || die "Otro proceso creó $dst durante la copia."
+    rmdir -- "$staging"
+    trap - EXIT
+)
+
+link_migrated_directory() (
+    local src=$1 dst=$2 recovery_prefix=$3 merged=$4
+    local parent=${src%/*} leaf=${src##*/} backup
+    if [[ ! -d $src ]]; then
+        ln -sT -- "$dst" "$src"
+        return
+    fi
+    backup=$(mktemp -d -- "$parent/${recovery_prefix}XXXXXXXX")
+    printf 'Original de recuperación durante la migración: %s/%s\n' "$backup" "$leaf"
+    # Si la verificación final o la creación del enlace falla, restaura
+    # el nombre original siempre que otra sesión no lo haya ocupado.
+    trap 'if present "$backup/$leaf" && ! present "$src"; then mv -nT -- "$backup/$leaf" "$src"; fi
+          if ! present "$backup/$leaf"; then rmdir -- "$backup"; fi' EXIT
+    mv -T -- "$src" "$backup/$leaf"
+    if $merged; then
+        check_cache_copy "$backup/$leaf" "$dst"
+    else
+        diff -qr --no-dereference -- "$backup/$leaf" "$dst" ||
+            die "El original cambió durante la migración. Se conserva la copia de sgoinfre en $dst"
+    fi
+    ln -sT -- "$dst" "$src"
+    trap - EXIT
+    rm -rf --one-file-system -- "$backup"
+)
+
 migrate_directory() (
     local relative=$1 src="$home/$1" dst="$sgo/$1"
-    local parent=${src%/*} leaf=${src##*/} recovery_prefix=.fclean-original.
-    local staging backup link target resolved special merged=false
+    local parent=${src%/*} recovery_prefix=.fclean-original.
+    local backup link target resolved special merged=false
     if [[ $relative == .cache ]]; then recovery_prefix=.fclean-cache-original.; fi
     if [[ ! -L $parent ]]; then
         for backup in "$parent/$recovery_prefix"*; do
@@ -1600,40 +2024,8 @@ migrate_directory() (
         return 0
     fi
     mkdir -p -- "$parent"
-    if [[ ! -d $dst ]]; then
-        staging=$(mktemp -d -- "${dst%/*}/.fclean-copia.XXXXXXXX")
-        trap 'rm -rf --one-file-system -- "$staging"' EXIT
-        mkdir -- "$staging/data"
-        if [[ -d $src ]]; then
-            cp -a -- "$src/." "$staging/data/"
-            diff -qr --no-dereference -- "$src" "$staging/data" || die 'La copia no coincide con el original.'
-            chmod 700 -- "$staging/data"
-        fi
-        mv -nT -- "$staging/data" "$dst"
-        [[ ! -d $staging/data ]] || die "Otro proceso creó $dst durante la copia."
-        rmdir -- "$staging"
-        trap - EXIT
-    fi
-    if [[ -d $src ]]; then
-        backup=$(mktemp -d -- "$parent/${recovery_prefix}XXXXXXXX")
-        printf 'Original de recuperación durante la migración: %s/%s\n' "$backup" "$leaf"
-        # Si la verificación final o la creación del enlace falla, restaura
-        # el nombre original siempre que otra sesión no lo haya ocupado.
-        trap 'if present "$backup/$leaf" && ! present "$src"; then mv -nT -- "$backup/$leaf" "$src"; fi
-              if ! present "$backup/$leaf"; then rmdir -- "$backup"; fi' EXIT
-        mv -T -- "$src" "$backup/$leaf"
-        if $merged; then
-            check_cache_copy "$backup/$leaf" "$dst"
-        else
-            diff -qr --no-dereference -- "$backup/$leaf" "$dst" ||
-                die "El original cambió durante la migración. Se conserva la copia de sgoinfre en $dst"
-        fi
-        ln -sT -- "$dst" "$src"
-        trap - EXIT
-        rm -rf --one-file-system -- "$backup"
-    else
-        ln -sT -- "$dst" "$src"
-    fi
+    if [[ ! -d $dst ]]; then publish_migration_copy "$src" "$dst"; fi
+    link_migrated_directory "$src" "$dst" "$recovery_prefix" "$merged"
     printf 'Directorio migrado y enlazado: %s -> %s\n' "$src" "$dst"
 )
 
@@ -1662,39 +2054,30 @@ cache_migration_ready() {
             'una aplicación que usa la caché'
 }
 
-case $mode in
-    --funinstall)
-        uninstall_files check
-        if present "$desktop"; then
-            [[ -f $desktop && ! -L $desktop ]] && grep -Fxq -- "$marker" "$desktop" ||
-                die "La entrada $desktop no pertenece a fclean."
-        fi
-        update_zshrc funinstall "$zshrc"
-        if [[ $zshrc != "$HOME/.zshrc" ]]; then update_zshrc funinstall "$HOME/.zshrc"; fi
-        if present "$desktop"; then rm -- "$desktop"; fi
-        inspect_home_venvs || die 'Quedan archivos de seguimiento por revisar. Se conserva la instalación para poder reintentarlo.'
-        if [[ -d $sgo ]] && sgo_available && trusted_destination "$sgo"; then
-            inspect_home_venvs "$(realpath -e -- "$sgo")" ||
-                die 'Quedan archivos de seguimiento por revisar en sgoinfre. Se conserva la instalación para poder reintentarlo.'
-        fi
-        uninstall_files remove
-        if [[ ! -L $lock && -O $lock && /proc/self/fd/9 -ef $lock ]]; then rm -- "$lock"; fi
-        printf 'Instalación de fclean eliminada, incluido el script.\n'
-        exit 0 ;;
-    --prepare-env)
-        ensure_sgo_directories "$sgo/.cache/uv" "$sgo/.cache/huggingface" "$sgo/.local/share"
-        exit 0 ;;
-    --migrate-cache)
-        sgo_available || die "No se pudo verificar el almacenamiento de $sgo"
-        cache_migration_ready || exit 1
-        repair_link "$home/.cache" "$sgo/.cache"
-        migrate_directory .cache
-        exit 0 ;;
-esac
-declare -A managed_dirs=()
-sgo_root=''
-sgo_identity=''
-if [[ $mode != --migrate && -d $sgo ]] && sgo_available; then
+full_uninstall() {
+    local venv_policy
+    venv_policy=$(write_venv_policy)
+    uninstall_files check
+    remove_autostart funinstall
+    inspect_home_venvs || die 'Quedan archivos de seguimiento por revisar. Se conserva la instalación para poder reintentarlo.'
+    if [[ -d $sgo ]] && sgo_available && trusted_destination "$sgo"; then
+        inspect_home_venvs "$(realpath -e -- "$sgo")" ||
+            die 'Quedan archivos de seguimiento por revisar en sgoinfre. Se conserva la instalación para poder reintentarlo.'
+    fi
+    uninstall_files remove
+    if [[ ! -L $lock && -O $lock && /proc/self/fd/9 -ef $lock ]]; then rm -- "$lock"; fi
+    printf 'Instalación de fclean eliminada, incluido el script.\n'
+}
+
+migrate_cache() {
+    sgo_available || die "No se pudo verificar el almacenamiento de $sgo"
+    cache_migration_ready || exit 1
+    repair_link "$home/.cache" "$sgo/.cache"
+    migrate_directory .cache
+}
+
+find_managed_links() {
+    [[ -d $sgo ]] && sgo_available || return 0
     sgo_root=$(realpath -e -- "$sgo")
     sgo_identity=$(stat -Lc '%d:%i' -- "$sgo_root")
     register_migrated_link .cache .cache
@@ -1705,53 +2088,34 @@ if [[ $mode != --migrate && -d $sgo ]] && sgo_available; then
     if [[ -L $home/.vscode ]]; then register_migrated_link .vscode .vscode
     else register_migrated_link .vscode/extensions .vscode/extensions
     fi
-fi
-if has_legacy_block "$zshrc"; then
-    notice 'El bloque antiguo sigue activo. Usa --install para retirarlo con copia de seguridad.'
-fi
+}
+
 format_size() {
-    local kib=$1
+    local kib=$1 unit scale fraction
     if (( kib == 0 )); then
         printf '0 B'
         return
-    fi
-    if (( kib < 1024 )); then
+    elif (( kib < 1024 )); then
         printf '%d KiB' "$kib"
         return
-    fi
-    if (( kib < 1048576 )); then
-        local mib=$(( kib / 1024 ))
-        local rem=$(( (kib % 1024) * 100 / 1024 ))
-        if (( rem == 0 )); then
-            printf '%d MiB' "$mib"
-        elif (( rem % 10 == 0 )); then
-            printf '%d.%d MiB' "$mib" "$(( rem / 10 ))"
-        else
-            printf '%d.%02d MiB' "$mib" "$rem"
-        fi
-        return
-    fi
-    if (( kib < 1073741824 )); then
-        local gib=$(( kib / 1048576 ))
-        local rem=$(( (kib % 1048576) * 100 / 1048576 ))
-        if (( rem == 0 )); then
-            printf '%d GiB' "$gib"
-        elif (( rem % 10 == 0 )); then
-            printf '%d.%d GiB' "$gib" "$(( rem / 10 ))"
-        else
-            printf '%d.%02d GiB' "$gib" "$rem"
-        fi
-        return
-    fi
-    local tib=$(( kib / 1073741824 ))
-    local rem=$(( (kib % 1073741824) * 100 / 1073741824 ))
-    if (( rem == 0 )); then
-        printf '%d TiB' "$tib"
-    elif (( rem % 10 == 0 )); then
-        printf '%d.%d TiB' "$tib" "$(( rem / 10 ))"
+    elif (( kib < 1048576 )); then
+        unit=MiB
+        scale=1024
+    elif (( kib < 1073741824 )); then
+        unit=GiB
+        scale=1048576
     else
-        printf '%d.%02d TiB' "$tib" "$rem"
+        unit=TiB
+        scale=1073741824
     fi
+    printf '%d' "$(( kib / scale ))"
+    fraction=$(( (kib % scale) * 100 / scale ))
+    if (( fraction % 10 != 0 )); then
+        printf '.%02d' "$fraction"
+    elif (( fraction != 0 )); then
+        printf '.%d' "$(( fraction / 10 ))"
+    fi
+    printf ' %s' "$unit"
 }
 
 print_clean_summary() {
@@ -1771,30 +2135,25 @@ print_clean_summary() {
 
 print_dry_run_summary() {
     printf '\nResumen estimado (--dry-run):\n'
-    printf '  Total por limpieza (home y sgoinfre): %s\n' "$(format_size "$total_cleaned_kib")"
-    printf '  Total por migración opcional (espacio liberado en home): %s\n' "$(format_size "$total_migration_kib")"
+    printf '  Total por limpieza (home y sgoinfre): %s\n' "$(format_size "$1")"
+    printf '  Total por migración opcional (espacio liberado en home): %s\n' "$(format_size "$2")"
     printf '  Estimaciones independientes: no se suman, pueden incluir el mismo contenido.\n'
 }
 
-total_cleaned_kib=0
-total_migration_kib=0
-if [[ $mode != --migrate ]]; then
+run_cleanup() {
+    local any_cleaned=false size_spec rest kib formatted report_fd report_pid venv_input
     if [[ $mode == --dry-run ]]; then
         printf 'Contenido que se eliminaría:\n'
     else
         printf 'Contenido eliminado:\n'
     fi
-    any_cleaned=false
+    if [[ $mode == --fclean ]]; then exec {venv_input}<&0; fi
     exec {report_fd}< <(clean_app_caches; inspect_home_venvs)
     report_pid=$!
     while IFS=$'\t' read -r size_spec rest || [[ -n $size_spec ]]; do
         [[ -n $size_spec ]] || continue
         any_cleaned=true
-        if [[ $size_spec =~ ^([0-9]+)$ ]]; then
-            kib=${BASH_REMATCH[1]}
-            total_cleaned_kib=$((total_cleaned_kib + kib))
-            formatted=$(format_size "$kib")
-        elif [[ $size_spec =~ ^([0-9]+)[[:space:]]*KiB$ ]]; then
+        if [[ $size_spec =~ ^([0-9]+)([[:space:]]*KiB)?$ ]]; then
             kib=${BASH_REMATCH[1]}
             total_cleaned_kib=$((total_cleaned_kib + kib))
             formatted=$(format_size "$kib")
@@ -1809,14 +2168,18 @@ if [[ $mode != --migrate ]]; then
     done <&"$report_fd"
     exec {report_fd}<&-
     wait "$report_pid" || die 'No se pudo completar el recorrido de limpieza.'
+    if [[ $mode == --fclean ]]; then exec {venv_input}<&-; fi
     if ! $any_cleaned; then
         printf 'No se encontró contenido que limpiar.\n'
     fi
-fi
-if ! sgo_available; then
-    notice "No se pudo verificar $sgo como almacenamiento separado y escribible."
-    [[ $mode != --migrate ]] || exit 1
-else
+}
+
+handle_migrations() {
+    if ! sgo_available; then
+        notice "No se pudo verificar $sgo como almacenamiento separado y escribible."
+        if [[ $mode == --migrate ]]; then return 1; fi
+        return 0
+    fi
     if [[ $mode == --migrate ]]; then
         app_closed "$code_processes" 'la migración de extensiones de VS Code' || exit 1
     else
@@ -1834,9 +2197,52 @@ else
                 preview_migration .cache
             fi ;;
     esac
-fi
-if [[ $mode == --clean || $mode == --fclean ]]; then
-    print_clean_summary "$total_cleaned_kib"
-elif [[ $mode == --dry-run ]]; then
-    print_dry_run_summary
-fi
+}
+
+run_maintenance() {
+    local -A managed_dirs=()
+    local sgo_root='' sgo_identity='' total_cleaned_kib=0 total_migration_kib=0 venv_policy
+    if [[ $mode != --migrate ]]; then
+        venv_policy=$(write_venv_policy)
+        find_managed_links
+    fi
+    if has_legacy_block "$zshrc"; then
+        notice 'El bloque antiguo sigue activo. Usa --install para retirarlo con copia de seguridad.'
+    fi
+    if [[ $mode != --migrate ]]; then run_cleanup; fi
+    handle_migrations
+    case $mode in
+        --clean|--fclean) print_clean_summary "$total_cleaned_kib" ;;
+        --dry-run) print_dry_run_summary "$total_cleaned_kib" "$total_migration_kib" ;;
+    esac
+}
+
+main() {
+    if (( $# == 0 )); then usage; return; fi
+    local mode=$1 home sgo config installed desktop zshrc runtime lock
+    local resumed_clean=false
+    local -a mounts=()
+
+    validate_arguments "$@"
+    case $mode in --help|-h) usage; return ;; esac
+    initialize_paths
+    acquire_session_lock
+    unset FCLEAN_UPDATED_PID
+    if [[ $mode == --clean ]] && ! $resumed_clean; then update_before_clean; fi
+    read_mounts
+
+    case $mode in
+        --keep|--unkeep|--kept-list) manage_projects "${2:-.}" ;;
+        --alias) install_alias ;;
+        --install) install_autostart ;;
+        --uninstall)
+            remove_autostart uninstall
+            printf 'Inicio automático desactivado.\n' ;;
+        --funinstall) full_uninstall ;;
+        --prepare-env) ensure_sgo_directories "$sgo/.cache/uv" "$sgo/.cache/huggingface" "$sgo/.local/share" ;;
+        --migrate-cache) migrate_cache ;;
+        --clean|--fclean|--dry-run|--migrate) run_maintenance ;;
+    esac
+}
+
+main "$@"
