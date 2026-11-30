@@ -11,9 +11,9 @@ import unittest
 from functools import partialmethod
 
 if __package__:
-    from .test_clean_locations import CliSandbox, SCRIPT
+    from .cli_sandbox import CliSandbox, SCRIPT
 else:
-    from test_clean_locations import CliSandbox, SCRIPT
+    from cli_sandbox import CliSandbox, SCRIPT
 
 
 PUBLIC_FLAGS = (

@@ -32,9 +32,13 @@ class VenvCleanupTests(unittest.TestCase):
         self.site = next((self.env / "lib").glob("python*/site-packages"))
         self.stamp = self.site / "fclean_venv_usage_v1.pth"
         cleaner = (ROOT / "fclean").read_text(encoding="utf-8")
-        policy = cleaner.split("venv_policy=$(cat <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
-        scanner = cleaner.split("inspect_home_venvs() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
-        self.inspector = policy + "\n" + scanner
+
+        def python_block(name):
+            marker = f"<<'{name}'\n"
+            start = cleaner.index(marker) + len(marker)
+            return cleaner[start:cleaner.index(f"\n{name}\n", start)]
+
+        self.inspector = "\n".join(python_block(name) for name in ("VENV_POLICY", "VENV_SCAN"))
 
     def inspect(self, mode, days=0, env=None, answers=""):
         # Solo esta prueba adelanta el reloj. fclean no admite alterar el plazo desde el entorno.
