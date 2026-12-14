@@ -18,6 +18,9 @@ else:
 
 
 class CleanLocationsTests(CliSandbox):
+    def run_history(self, script):
+        return [json.loads(line) for line in script.with_name("fclean.log").read_text().splitlines()]
+
     def allocated_kib(self, *paths):
         entries = {(info.st_dev, info.st_ino): info.st_blocks
                    for path in paths for info in (path.lstat(),)}
@@ -133,6 +136,7 @@ printf '%s' "$status"
         self.assertIn("Limpieza desde la actualización:", result.stdout)
         self.assertFalse(cached.exists())
         self.assertEqual(installed.read_text(), upstream)
+        self.assertEqual([row["opcion"] for row in self.run_history(installed)], ["--install", "--clean"])
         requests = self.home / "update-requests"
         url = "https://raw.githubusercontent.com/Aimarr201/fclean/main/fclean"
         self.assertEqual(requests.read_text().splitlines(), [f"{url} sin-etag"])
@@ -152,6 +156,17 @@ printf '%s' "$status"
                 self.assertIn("Limpieza desde la actualización:", result.stdout)
                 self.assertEqual(installed.read_text(), upstream)
                 self.assertFalse(cached.exists())
+
+    def test_upstream_without_logging_keeps_the_installed_version_and_history(self):
+        self.stub_update_server()
+        self.run_cli("--install")
+        installed = self.home / ".config/fclean/fclean"
+        original = installed.read_text()
+        self.put("upstream-script", original.replace("# fclean: registro v1\n", "", 1))
+        self.put("update-status", "200")
+        self.run_command("bash", installed, "--clean")
+        self.assertEqual(installed.read_text(), original)
+        self.assertEqual([row["opcion"] for row in self.run_history(installed)], ["--install", "--clean"])
 
     def test_update_after_reinstall_preserves_registry_and_revalidates_the_new_copy(self):
         self.stub_update_server()
@@ -192,6 +207,68 @@ printf '%s' "$status"
                 self.assertIn("Limpieza actualizada:", result.stdout)
                 self.assertEqual(source.read_text(), original)
         self.assertEqual(len((self.home / "update-requests").read_text().splitlines()), 3)
+        history = self.run_history(source)
+        self.assertEqual([(row["opcion"], row["origen"], row["codigo"]) for row in history],
+                         [("--clean", "manual", 0)] * 3)
+        self.assertFalse((self.runtime / "fclean.log").exists())
+
+    def test_log_separates_preview_clean_and_failed_invocations(self):
+        cached = self.put(".cache/visible")
+        expected = self.allocated_kib(cached)
+        self.run_cli("--dry-run")
+        self.assertTrue(cached.exists())
+        self.run_cli("--clean")
+        self.assertFalse(cached.exists())
+        result = self.run_cli("--fclean", "--clean", check=False)
+        preview, clean, failure = self.run_history(self.script)
+        self.assertEqual(preview["limpieza_estimada_kib"], expected)
+        self.assertEqual(preview["migracion_estimada_kib"], 0)
+        self.assertNotIn("borrado_kib", preview)
+        self.assertEqual(clean["borrado_kib"], expected)
+        self.assertGreaterEqual(clean["disponible_home_kib"], 0)
+        self.assertEqual((clean["opcion"], clean["origen"], clean["estado"]), ("--clean", "manual", "ok"))
+        self.assertEqual((failure["opcion"], failure["estado"], failure["codigo"]), ("--fclean", "error", 2))
+        self.assertEqual(result.returncode, failure["codigo"])
+        self.assertNotIn("borrado_kib", failure)
+        self.assertEqual(self.script.with_name("fclean.log").stat().st_mode & 0o777, 0o600)
+
+    def test_unwritable_log_does_not_change_action_status_or_follow_a_link(self):
+        other = self.put("guardar", "original")
+        self.script.with_name("fclean.log").symlink_to(other)
+        for args, code in ((["--dry-run"], 0), (["--unknown"], 2)):
+            result = self.run_cli(*args, check=False)
+            self.assertEqual(result.returncode, code)
+            self.assertIn("no se ha guardado", result.stderr)
+        self.assertEqual(other.read_text(), "original")
+
+    def test_log_shows_previous_entries_before_recording_the_query(self):
+        log = self.script.with_name("fclean.log")
+        for empty_file in (False, True):
+            with self.subTest(empty_file=empty_file):
+                if empty_file:
+                    log.write_bytes(b"")
+                self.assertEqual(self.run_cli("--log").stdout, "Todavía no hay ejecuciones registradas.\n")
+                self.assertEqual([row["opcion"] for row in self.run_history(self.script)], ["--log"])
+        self.run_cli("--help")
+        previous = log.read_text()
+        self.assertEqual(self.run_cli("--log").stdout, previous)
+        self.assertEqual([row["opcion"] for row in self.run_history(self.script)], ["--log", "--help", "--log"])
+        self.assertEqual(list(self.runtime.iterdir()), [])
+
+    def test_log_refuses_to_print_an_unrelated_file(self):
+        other = self.put("privado", "contenido personal")
+        log = self.script.with_name("fclean.log")
+        log.symlink_to(other)
+        for use_link in (True, False):
+            with self.subTest(use_link=use_link):
+                if not use_link:
+                    log.unlink()
+                    log.write_bytes(other.read_bytes())
+                result = self.run_cli("--log", check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("No se pudo leer el registro", result.stderr)
+                self.assertEqual(log.read_text(), "contenido personal")
 
     @unittest.skipUnless(shutil.which("git"), "requiere Git para probar cambios del repositorio")
     def test_clean_preserves_worktree_edits(self):
@@ -212,7 +289,7 @@ printf '%s' "$status"
         self.assertFalse((self.home / "update-requests").exists())
         source.write_text(original)
         self.assertIn("Versión remota:", self.run_command("bash", source, "--clean").stdout)
-        self.assertEqual(self.run_command("git", "status", "--porcelain", cwd=repo).stdout, "")
+        self.assertEqual(self.run_command("git", "status", "--porcelain", cwd=repo).stdout, "?? fclean.log\n")
 
     def test_unmigrated_cache_without_sgoinfre(self):
         cache = self.home / ".cache"
@@ -467,7 +544,7 @@ printf '%s' "$status"
         link = self.home / "enlace"
         link.symlink_to(sub)
         original_entries = set(worktree.rglob("*"))
-        self.run_command("bash", SCRIPT, "--keep", cwd=sub)
+        self.run_command("bash", self.script, "--keep", cwd=sub)
         self.run_cli("--keep", link)
         self.assertEqual(json.loads(registry.read_text()), [str(worktree)])
         self.assertEqual(set(worktree.rglob("*")), original_entries)
@@ -476,7 +553,7 @@ printf '%s' "$status"
         module = self.put("python/src/pkg.py").parent
         self.run_cli("--keep", module)
         self.assertEqual(set(json.loads(registry.read_text())), {str(worktree), str(repo), str(python)})
-        self.run_command("bash", SCRIPT, "--unkeep", cwd=sub)
+        self.run_command("bash", self.script, "--unkeep", cwd=sub)
         self.run_cli("--uninstall")
         self.assertEqual(set(json.loads(registry.read_text())), {str(repo), str(python)})
         python.rename(self.home / "renombrado")
@@ -498,7 +575,7 @@ printf '%s' "$status"
         for project in (cache_project, external_project):
             self.assertIn(str(project / ".venv"), preview.stderr)
         self.run_cli("--clean")
-        result = self.run_command("bash", SCRIPT, "--fclean", answers="quizá\nn\ny\n")
+        result = self.run_command("bash", self.script, "--fclean", answers="quizá\nn\ny\n")
         self.assertIn("Responde y o n", result.stderr)
         self.assertTrue((cache_project / ".venv/bin/python").is_file())
         self.assertFalse((external_project / ".venv").exists())
@@ -530,7 +607,7 @@ printf '%s' "$status"
         for venv in venvs:
             self.run_command(sys.executable, "-I", "-m", "venv", "--without-pip", venv)
         original = (extension / "package.json").read_bytes()
-        result = self.run_command("bash", SCRIPT, "--fclean", answers="n\ny\n")
+        result = self.run_command("bash", self.script, "--fclean", answers="n\ny\n")
         self.assertEqual(result.stderr.count("[y/N]"), 2)
         kept, removed = sorted(venvs, key=lambda v: result.stderr.index(repr(str(v))))
         self.assertTrue((kept / "bin/python").is_file())
@@ -544,7 +621,7 @@ printf '%s' "$status"
         sessions = [dict(self.env, XDG_RUNTIME_DIR=str(self.new_directory())) for project in projects]
         def register(pair):
             project, env = pair
-            subprocess.run(["bash", SCRIPT, "--keep", project], env=env, cwd=self.home, check=True,
+            subprocess.run(["bash", self.script, "--keep", project], env=env, cwd=self.home, check=True,
                            capture_output=True, timeout=10)
         with ThreadPoolExecutor(max_workers=len(projects)) as executor:
             list(executor.map(register, zip(projects, sessions)))
@@ -832,7 +909,7 @@ printf '%s' "$status"
         original = zshrc.read_text()
         self.assertEqual(original.count("alias fclean="), 1)
         self.assertNotIn("--prepare-env", original)
-        self.assertEqual(list(installed.parent.iterdir()), [installed])
+        self.assertEqual(set(installed.parent.iterdir()), {installed, installed.with_name("fclean.log")})
         self.assertEqual(installed.stat().st_mtime_ns, installed_time)
         self.assertFalse((self.home / ".config/autostart").exists())
         elsewhere = self.new_directory()
@@ -1052,6 +1129,10 @@ printf '%s' "$status"
         cached = self.put(".cache/visible")
         self.run_command(*shlex.split(entry["Exec"]), cwd=workdir)
         self.assertFalse(cached.exists())
+        history = self.run_history(workdir / "fclean")
+        self.assertEqual((history[-1]["opcion"], history[-1]["origen"]), ("--clean", "automático"))
+        self.assertIn(("--prepare-env", "automático"), [(r["opcion"], r["origen"]) for r in history])
+        self.assertIn(("--help", "manual"), [(r["opcion"], r["origen"]) for r in history])
 
         backups = list(self.home.glob("zshrc-real.antes-de-fclean.*"))
         self.assertEqual(len(backups), 1)

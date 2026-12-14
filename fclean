@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # fclean para las sesiones de usuario de Ubuntu del campus 42.
 # fclean: actualizaciones v1
+# fclean: registro v1
 # Con source, la Zsh que inició la instalación recarga su configuración al terminar.
 if [ -n "${ZSH_VERSION:-}" ] && [ -z "${BASH_VERSION:-}" ]; then
     if [[ $ZSH_EVAL_CONTEXT == *:file ]]; then
@@ -31,6 +32,7 @@ Uso: fclean [opción [ruta]] o bash fclean [opción [ruta]]
   --keep [ruta]    Protege los venvs del proyecto indicado o del proyecto actual.
   --unkeep [ruta]  Retira la protección registrada del proyecto.
   --kept-list      Muestra los proyectos protegidos, incluso si se han movido.
+  --log            Muestra por consola el historial completo de ejecuciones.
   --migrate        Traslada las extensiones de VS Code a sgoinfre.
   --migrate-cache  Traslada ~/.cache a sgoinfre.
   --alias          Instala el script y el alias de Zsh, y retira la descarga original.
@@ -47,9 +49,88 @@ die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 notice() { printf '%s\n' "$*" >&2; }
 present() { [[ -e $1 || -L $1 ]]; }
 
+run_log() {
+    local action=$1 status=${2:-0}
+    [[ -n $run_log_dir ]] || return 0
+    python3 -IS - "$run_log_dir/fclean.log" "$action" "$run_option" "$run_origin" "$status" \
+        "$total_cleaned_kib" "$total_migration_kib" <<'RUN_LOG'
+import datetime
+import fcntl
+import json
+import os
+import stat
+import sys
+
+path, action, option, origin, status, cleaned, migration = sys.argv[1:]
+reading = action == "show"
+
+def summary_line():
+    entry = {"fclean": 1, "fecha": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+             "origen": origin, "opcion": option, "estado": "ok" if status == "0" else "error", "codigo": int(status)}
+    if option == "--dry-run" and cleaned:
+        entry.update(limpieza_estimada_kib=int(cleaned), migracion_estimada_kib=int(migration))
+    elif option in ("--clean", "--fclean") and cleaned:
+        entry["borrado_kib"] = int(cleaned)
+        try:
+            disk = os.statvfs(os.environ["HOME"])
+            entry["disponible_home_kib"] = disk.f_bavail * disk.f_frsize // 1024
+        except (OSError, KeyError):
+            pass
+    return (json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+
+def show_history(stream, size):
+    if not size:
+        print("Todavía no hay ejecuciones registradas.")
+    # El historial crece por el final. Muestra solo lo que había al iniciar la consulta.
+    while size:
+        block = stream.read(min(size, 65536))
+        if not block:
+            raise OSError("el registro se ha acortado durante la lectura")
+        sys.stdout.buffer.write(block)
+        size -= len(block)
+
+try:
+    access = os.O_RDONLY if reading else os.O_RDWR | os.O_CREAT | os.O_APPEND
+    try:
+        fd = os.open(path, access | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except FileNotFoundError:
+        if not reading:
+            raise
+        print("Todavía no hay ejecuciones registradas.")
+        sys.exit(0)
+    with os.fdopen(fd, "rb" if reading else "r+b", buffering=0) as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise ValueError("el destino no es un archivo personal ordinario")
+        fcntl.flock(fd, fcntl.LOCK_SH if reading else fcntl.LOCK_EX)
+        prefix = b'{"fclean":1,'
+        previous_size = os.fstat(fd).st_size
+        if previous_size and os.pread(fd, len(prefix), 0) != prefix:
+            raise ValueError("el archivo existente no es un registro de fclean")
+        if reading:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            show_history(stream, previous_size)
+        else:
+            line = summary_line()
+            if stream.write(line) != len(line):
+                stream.truncate(previous_size)
+                raise OSError("escritura incompleta")
+except (OSError, ValueError) as exc:
+    verb = "leer" if reading else "escribir"
+    sys.exit(f"No se pudo {verb} el registro {path!r}: {exc}")
+RUN_LOG
+}
+
+finish_run() {
+    local status=$?
+    trap - EXIT
+    run_log append "$status" || notice 'El resumen de esta ejecución no se ha guardado.'
+    exit "$status"
+}
+
 is_option() {
     case $1 in
-        --help|-h|--dry-run|--clean|--fclean|--keep|--unkeep|--kept-list|--migrate|--migrate-cache|--alias|--install|--uninstall|--funinstall|--prepare-env) return 0 ;;
+        --help|-h|--dry-run|--clean|--fclean|--keep|--unkeep|--kept-list|--log|--migrate|--migrate-cache|--alias|--install|--uninstall|--funinstall|--prepare-env) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -158,7 +239,7 @@ update_clean_copy() (
         "${conditional[@]}" --etag-save "$stage/etag" --output "$stage/script" \
         --write-out '%{http_code}' "$upstream") || exit 2
     [[ $response != 304 ]] || exit 1
-    [[ $response == 200 ]] && valid_update "$stage/script" || exit 2
+    [[ $response == 200 ]] && valid_logged_update "$stage/script" || exit 2
     if ! cmp -s -- "$target" "$stage/script"; then
         chmod --reference="$target" -- "$stage/script" && mv -T -- "$stage/script" "$target" || exit 2
         changed=true
@@ -169,6 +250,11 @@ update_clean_copy() (
     fi
     $changed
 )
+
+valid_logged_update() {
+    # Una versión anterior perdería el resumen al sustituir este proceso.
+    valid_update "$1" && grep -Fxq -- '# fclean: registro v1' "$1"
+}
 
 update_before_clean() {
     local source_script update_target updated=false
@@ -185,8 +271,8 @@ update_before_clean() {
         notice 'No se pudo actualizar fclean. Se continúa con la copia disponible.'
     fi
     if $updated || { [[ $update_target != "$source_script" ]] &&
-                     ! cmp -s -- "$source_script" "$update_target" && valid_update "$update_target"; }; then
-        FCLEAN_UPDATED_PID="$$" exec /bin/bash -- "$update_target" --clean
+                     ! cmp -s -- "$source_script" "$update_target" && valid_logged_update "$update_target"; }; then
+        FCLEAN_UPDATED_PID="$$" FCLEAN_LOG_DIR="$run_log_dir" exec /bin/bash -- "$update_target" --clean
     fi
 }
 
@@ -213,7 +299,7 @@ write_zsh_block() {
         return
     fi
     printf '%s\n' "$env_begin"
-    printf 'if %s --prepare-env; then\n' "$installed_command"
+    printf 'if FCLEAN_AUTOMATIC=1 %s --prepare-env; then\n' "$installed_command"
     cat <<'ZSH'
     SGO="$HOME/sgoinfre/$USER"
     export XDG_CACHE_HOME="$SGO/.cache"
@@ -495,7 +581,7 @@ install_autostart() (
     entry=$(mktemp -- "${desktop%/*}/.42-fclean.XXXXXXXX")
     trap 'rm -f -- "$tmp" "$entry"' EXIT
     cp -- "${BASH_SOURCE[0]}" "$tmp"
-    printf '[Desktop Entry]\n%s\nType=Application\nName=fclean 42\nPath=%s\nExec=/bin/bash ./fclean --clean\nTerminal=false\n' "$marker" "$path" > "$entry"
+    printf '[Desktop Entry]\n%s\nType=Application\nName=fclean 42\nPath=%s\nExec=/usr/bin/env FCLEAN_AUTOMATIC=1 /bin/bash ./fclean --clean\nTerminal=false\n' "$marker" "$path" > "$entry"
     update_zshrc install "$zshrc"
     mv -T -- "$tmp" "$installed"
     mv -T -- "$entry" "$desktop"
@@ -1303,7 +1389,7 @@ def check_directory(path, *, installation=False):
             if re.fullmatch(r"\.fclean-update\.[A-Za-z0-9]{8}", name):
                 check_directory(child)
                 continue
-            known = name in {"fclean", "fclean.etag", "fclean.update.lock",
+            known = name in {"fclean", "fclean.etag", "fclean.update.lock", "fclean.log",
                              "protected-projects.json", "protected-projects.lock"} or re.fullmatch(
                 r"\.instalacion\.[A-Za-z0-9]{8}|\.protected-projects\.[a-z0-9_]{8}", name)
         else:
@@ -1312,6 +1398,11 @@ def check_directory(path, *, installation=False):
             raise ValueError(f"contenido inesperado en la instalación: {child!r}")
         if installation and name == "fclean":
             check_script(child)
+        if installation and name == "fclean.log":
+            prefix = b'{"fclean":1,'
+            with open(child, "rb") as stream:
+                if entry.st_nlink != 1 or stream.read(len(prefix)) not in (b"", prefix):
+                    raise ValueError(f"registro ajeno a fclean: {child!r}")
 
 try:
     if os.path.lexists(directory):
@@ -2201,8 +2292,10 @@ handle_migrations() {
 
 run_maintenance() {
     local -A managed_dirs=()
-    local sgo_root='' sgo_identity='' total_cleaned_kib=0 total_migration_kib=0 venv_policy
+    local sgo_root='' sgo_identity='' venv_policy
     if [[ $mode != --migrate ]]; then
+        total_cleaned_kib=0
+        total_migration_kib=0
         venv_policy=$(write_venv_policy)
         find_managed_links
     fi
@@ -2224,25 +2317,45 @@ main() {
     local -a mounts=()
 
     validate_arguments "$@"
-    case $mode in --help|-h) usage; return ;; esac
+    case $mode in
+        --help|-h) usage; return ;;
+        --log) run_log show; return ;;
+    esac
     initialize_paths
+    # GIO también permite reconocer entradas .desktop instaladas antes del registro.
+    if [[ $mode == --clean && ${GIO_LAUNCHED_DESKTOP_FILE_PID:-} == "$$" &&
+          ${GIO_LAUNCHED_DESKTOP_FILE:-} == "$desktop" ]]; then run_origin=automático; fi
     acquire_session_lock
-    unset FCLEAN_UPDATED_PID
+    if $resumed_clean && [[ ${FCLEAN_LOG_DIR:-} == /* ]]; then run_log_dir=$FCLEAN_LOG_DIR; fi
+    unset FCLEAN_UPDATED_PID FCLEAN_LOG_DIR
     if [[ $mode == --clean ]] && ! $resumed_clean; then update_before_clean; fi
     read_mounts
 
     case $mode in
         --keep|--unkeep|--kept-list) manage_projects "${2:-.}" ;;
-        --alias) install_alias ;;
-        --install) install_autostart ;;
+        --alias) install_alias; run_log_dir=${installed%/*} ;;
+        --install) install_autostart; run_log_dir=${installed%/*} ;;
         --uninstall)
             remove_autostart uninstall
             printf 'Inicio automático desactivado.\n' ;;
-        --funinstall) full_uninstall ;;
+        --funinstall)
+            full_uninstall
+            if [[ ! -d $run_log_dir ]]; then run_log_dir=''; fi ;;
         --prepare-env) ensure_sgo_directories "$sgo/.cache/uv" "$sgo/.cache/huggingface" "$sgo/.local/share" ;;
         --migrate-cache) migrate_cache ;;
         --clean|--fclean|--dry-run|--migrate) run_maintenance ;;
     esac
 }
 
+run_script=$(realpath -e -- "${BASH_SOURCE[0]}")
+run_log_dir=${run_script%/*}
+run_log_dir=${run_log_dir:-/}
+run_option=${1---help}
+if [[ $run_option == -h ]]; then run_option=--help; fi
+if ! is_option "$run_option"; then run_option='desconocida'; fi
+run_origin=manual
+if [[ ${FCLEAN_AUTOMATIC:-} == 1 ]]; then run_origin=automático; fi
+total_cleaned_kib=''
+total_migration_kib=''
+trap finish_run EXIT
 main "$@"

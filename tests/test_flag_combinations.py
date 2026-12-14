@@ -17,19 +17,21 @@ else:
 
 
 PUBLIC_FLAGS = (
-    "--help", "--dry-run", "--clean", "--fclean", "--keep", "--unkeep", "--kept-list",
+    "--help", "--dry-run", "--clean", "--fclean", "--keep", "--unkeep", "--kept-list", "--log",
     "--migrate", "--migrate-cache", "--alias", "--install", "--uninstall", "--funinstall",
 )
 MODES = (*PUBLIC_FLAGS, "--prepare-env")
-READ_ONLY = {"--help", "--dry-run", "--kept-list"}
+READ_ONLY = {"--help", "--dry-run", "--kept-list", "--log"}
 MOUNT_NEEDED = {"--prepare-env", "--migrate", "--migrate-cache"}
 
 
-def tree_contents(*roots):
+def tree_contents(*roots, logs=()):
     """Compara nombres, contenido, permisos y enlaces sin seguir enlaces fuera del árbol."""
     entries = {}
     for root in roots:
         for path in root.rglob("*"):
+            if path in logs:
+                continue
             mode = path.lstat().st_mode
             if stat.S_ISLNK(mode):
                 content = os.readlink(path)
@@ -52,6 +54,7 @@ class FlagCombinationTests(CliSandbox):
         download = self.put("descarga/fclean", SCRIPT.read_text())
         config = self.home / ".config"
         installed = config / "fclean/fclean"
+        logs = {download.with_name("fclean.log"), installed.with_name("fclean.log")}
         desktop = config / "autostart/42-fclean.desktop"
         registry = config / "fclean/protected-projects.json"
         zshrc = self.put(".zshrc", "# configuración personal\n")
@@ -67,12 +70,12 @@ class FlagCombinationTests(CliSandbox):
         for step, mode in enumerate(sequence):
             with self.subTest(step=step + 1, mode=mode):
                 compare_tree = mode in READ_ONLY or (step == 1 and first == second)
-                before = tree_contents(*roots) if compare_tree else None
+                before = tree_contents(*roots, logs=logs) if compare_tree else None
                 script = installed if installed.exists() else download
                 args = [project] if mode in ("--keep", "--unkeep") else []
                 result = self.run_command("bash", script, mode, *args, answers="n\n")
                 if compare_tree:
-                    self.assertEqual(tree_contents(*roots), before)
+                    self.assertEqual(tree_contents(*roots, logs=logs), before)
 
                 if mode == "--install":
                     has_alias = autostart = True
@@ -137,7 +140,7 @@ class FlagCombinationTests(CliSandbox):
                 result = self.run_command("bash", download, first, second, check=False)
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertIn("Uso:", result.stderr)
-        self.assertEqual(tree_contents(self.home, self.runtime), original)
+        self.assertEqual(tree_contents(self.home, self.runtime, logs={download.with_name("fclean.log")}), original)
         self.run_command("bash", download, "--keep", "./--clean")
         self.assertEqual(self.run_cli("--kept-list").stdout.splitlines(), [repr(str(self.home / "--clean"))])
 
@@ -169,7 +172,7 @@ class FlagCombinationTests(CliSandbox):
         self.assertEqual(len(json.loads(registry.read_text())), 1)
         self.run_cli("--clean")
         for _ in range(2):
-            result = self.run_command("bash", SCRIPT, "--fclean", answers="n\n")
+            result = self.run_command("bash", self.script, "--fclean", answers="n\n")
             self.assertEqual(result.stderr.count("[y/N]"), 1)
             self.assertTrue((venv / "bin/python").is_file())
         self.run_cli("--unkeep", moved)
@@ -191,8 +194,8 @@ class FlagCombinationTests(CliSandbox):
         (extensions / ".obsolete").write_text(json.dumps({key: True}))
         self.run_cli("--clean")
         self.assertTrue((project / "env/bin/python").exists())
-        self.assertEqual(self.run_command("bash", SCRIPT, "--fclean", answers="n\n").stderr.count("[y/N]"), 1)
-        result = self.run_command("bash", SCRIPT, "--fclean", answers="y\n")
+        self.assertEqual(self.run_command("bash", self.script, "--fclean", answers="n\n").stderr.count("[y/N]"), 1)
+        result = self.run_command("bash", self.script, "--fclean", answers="y\n")
         self.assertEqual(result.stderr.count("[y/N]"), 1)
         self.assertFalse(project.exists())
         self.assertIn("ruta ausente", self.run_cli("--kept-list").stdout)
@@ -255,7 +258,7 @@ class FlagCombinationTests(CliSandbox):
                 with self.subTest(sourced=flag):
                     self.run_command("zsh", "-fc", 'source "$1" "$2"; [[ $? == 2 && $1 == "$3" ]]',
                                      "zsh", script, flag, script)
-        self.assertEqual(tree_contents(self.home, self.runtime), original)
+        self.assertEqual(tree_contents(self.home, self.runtime, logs={script.with_name("fclean.log")}), original)
 
 
 # unittest identifica cada orden por separado y prepara un entorno aislado para él.

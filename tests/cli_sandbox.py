@@ -22,6 +22,8 @@ class CliSandbox(unittest.TestCase):
         self.home = self.new_directory()
         self.runtime = self.new_directory()
         self.commands = self.new_directory()
+        self.script = self.new_directory() / "fclean"
+        self.script.write_bytes(SCRIPT.read_bytes())
         try:
             self.user = pwd.getpwuid(os.getuid()).pw_name
         except KeyError:
@@ -33,7 +35,8 @@ class CliSandbox(unittest.TestCase):
                         XDG_RUNTIME_DIR=str(self.runtime), XDG_CONFIG_HOME=str(self.home / ".config"),
                         PATH=str(self.commands) + os.pathsep + os.environ["PATH"])
         for name in ("BASH_ENV", "ENV", "VIRTUAL_ENV", "VSCODE_EXTENSIONS", "ZDOTDIR", "SGO", "XDG_CACHE_HOME",
-                     "XDG_DATA_HOME", "UV_CACHE_DIR", "HF_HOME"):
+                     "XDG_DATA_HOME", "UV_CACHE_DIR", "HF_HOME", "FCLEAN_AUTOMATIC", "FCLEAN_LOG_DIR",
+                     "FCLEAN_UPDATED_PID", "GIO_LAUNCHED_DESKTOP_FILE", "GIO_LAUNCHED_DESKTOP_FILE_PID"):
             self.env.pop(name, None)
         self.stub("pgrep", "exit 1")
         self.stub("flatpak", "exit 0")
@@ -71,7 +74,7 @@ class CliSandbox(unittest.TestCase):
         if options == ("--alias",):
             download = self.put("descarga/fclean", SCRIPT.read_text())
             return self.run_command("bash", download, *options, check=check)
-        return self.run_command("bash", SCRIPT, *options, check=check)
+        return self.run_command("bash", self.script, *options, check=check)
 
     def put(self, relative, content="datos", base=None):
         path = (base or self.home) / relative

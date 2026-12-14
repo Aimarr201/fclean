@@ -47,6 +47,7 @@ fclean --clean
 | `--keep [ruta]` | Protege los venvs del proyecto indicado o sin argumentos el proyecto actual. |
 | `--unkeep [ruta]` | Retira la protección del proyecto indicado o sin argumentos el proyecto actual. |
 | `--kept-list` | Muestra los proyectos registrados. |
+| `--log` | Muestra por terminal el historial completo de fclean. |
 | `--migrate-cache` | Traslada `~/.cache` a `sgoinfre` y deja un enlace simbólico. |
 | `--migrate` | Traslada las extensiones de VS Code a `sgoinfre` y deja un enlace simbólico. |
 | `--alias` | Añade el alias de Zsh apuntando a `~/.config/fclean/fclean`. |
@@ -96,10 +97,12 @@ fclean --migrate
 ```
 
 
-## Registro de la limpieza
+## Historial de ejecuciones
 
-Puedes consultar el registro de la limpieza automática del arranque actual con este comando:
+Este comando muestra el historial completo, de la entrada más antigua a la más reciente.
 
 ```bash
-journalctl --user -b -t 42-fclean.desktop --no-pager
+fclean --log
 ```
+
+Cada línea indica la fecha y hora, la flag, el tipo de ejecución (`automático` o `manual`), el resultado y el código de salida.
