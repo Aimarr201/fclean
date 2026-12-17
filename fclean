@@ -2345,6 +2345,10 @@ main() {
         --migrate-cache) migrate_cache ;;
         --clean|--fclean|--dry-run|--migrate) run_maintenance ;;
     esac
+
+    if [[ $run_origin == manual && ( $mode == --install || $mode == --clean || $mode == --fclean ) ]]; then
+        printf '\nestrellita en github? 🥺\n'
+    fi
 }
 
 run_script=$(realpath -e -- "${BASH_SOURCE[0]}")
@@ -2357,5 +2361,5 @@ run_origin=manual
 if [[ ${FCLEAN_AUTOMATIC:-} == 1 ]]; then run_origin=automático; fi
 total_cleaned_kib=''
 total_migration_kib=''
-trap finish_run EXIT
+if [[ $run_option != --prepare-env ]]; then trap finish_run EXIT; fi
 main "$@"
