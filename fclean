@@ -2345,6 +2345,10 @@ main() {
         --migrate-cache) migrate_cache ;;
         --clean|--fclean|--dry-run|--migrate) run_maintenance ;;
     esac
+
+    if [[ $run_origin == manual && ( $mode == --install || $mode == --clean || $mode == --fclean ) ]]; then
+        printf '\nestrellita en github? 🥺\n'
+    fi
 }
 
 run_script=$(realpath -e -- "${BASH_SOURCE[0]}")

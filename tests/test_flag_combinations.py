@@ -129,6 +129,13 @@ class FlagCombinationTests(CliSandbox):
                     if migrated:
                         self.assertTrue(path.samefile(personal / relative))
 
+                message = "estrellita en github? 🥺"
+                if mode in ("--install", "--clean", "--fclean"):
+                    self.assertTrue(result.stdout.endswith(message + "\n"))
+                    self.assertEqual(result.stdout.count(message), 1)
+                else:
+                    self.assertNotIn(message, result.stdout)
+
     def test_two_flags_in_one_invocation_are_rejected_before_any_changes(self):
         download = self.put("fclean", SCRIPT.read_text())
         flags = (*MODES, "-h")
