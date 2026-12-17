@@ -1,5 +1,10 @@
 # Publicar fclean
 
+Antes de publicar hay que pasar los tests con:
+```bash
+bash -n fclean && python3 -B -W error -m unittest discover -s tests
+```
+
 Publica desde `dev` con una etiqueta `publicar-*`. GitHub Actions prueba el commit etiquetado y, si las pruebas pasan, copia de ese mismo commit `fclean` y `README.md` a `main`.
 
 
