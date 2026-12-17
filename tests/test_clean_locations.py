@@ -232,6 +232,23 @@ printf '%s' "$status"
         self.assertNotIn("borrado_kib", failure)
         self.assertEqual(self.script.with_name("fclean.log").stat().st_mode & 0o777, 0o600)
 
+    def test_prepare_env_never_creates_or_appends_to_the_log(self):
+        log = self.script.with_name("fclean.log")
+        self.assertEqual(self.run_cli("--prepare-env", check=False).returncode, 1)
+        self.assertFalse(log.exists())
+
+        self.mount_sgoinfre()
+        self.run_cli("--prepare-env")
+        self.assertFalse(log.exists())
+
+        self.run_cli("--help")
+        previous = log.read_bytes()
+        self.env["FCLEAN_AUTOMATIC"] = "1"
+        self.run_cli("--prepare-env")
+        (self.home / "sgoinfre").unlink()
+        self.assertEqual(self.run_cli("--prepare-env", check=False).returncode, 1)
+        self.assertEqual(log.read_bytes(), previous)
+
     def test_unwritable_log_does_not_change_action_status_or_follow_a_link(self):
         other = self.put("guardar", "original")
         self.script.with_name("fclean.log").symlink_to(other)
@@ -1127,11 +1144,11 @@ printf '%s' "$status"
         self.assertEqual(workdir, config / "fclean")
         self.assertEqual(entry["Terminal"], "false")
         cached = self.put(".cache/visible")
-        self.run_command(*shlex.split(entry["Exec"]), cwd=workdir)
+        automatic = self.run_command(*shlex.split(entry["Exec"]), cwd=workdir)
         self.assertFalse(cached.exists())
         history = self.run_history(workdir / "fclean")
         self.assertEqual((history[-1]["opcion"], history[-1]["origen"]), ("--clean", "automático"))
-        self.assertIn(("--prepare-env", "automático"), [(r["opcion"], r["origen"]) for r in history])
+        self.assertNotIn("--prepare-env", [r["opcion"] for r in history])
         self.assertIn(("--help", "manual"), [(r["opcion"], r["origen"]) for r in history])
 
         backups = list(self.home.glob("zshrc-real.antes-de-fclean.*"))
